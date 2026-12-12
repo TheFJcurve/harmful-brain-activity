@@ -1,18 +1,16 @@
-import os.path
+from pathlib import Path
 
-PATH = os.path.abspath('data')
-TRAIN_CSV = os.path.join(PATH, 'train.csv')
-TEST_CSV = os.path.join(PATH, 'test.csv')
-SUBMISSION_CSV = os.path.join(PATH, 'submission.csv')
-TEST_EEGS = os.path.join(PATH, 'test_eegs/')
-TRAIN_EEGS = os.path.join(PATH, 'train_eegs/')
-TEST_SPECTROGRAMS = os.path.join(PATH, 'test_spectrograms/')
-TRAIN_SPECTROGRAMS = os.path.join(PATH, 'train_spectrograms/')
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / 'data'
+LOGS = ROOT / 'logs'
 
-eeg_duration = 10000
-eeg_time = 50
-eeg_sample_rate = 200
-spectrogram_duration = 300
-spectrogram_time = 10 * 60
+TRAIN_CSV = DATA / 'train.csv'
+TEST_CSV = DATA / 'test.csv'
+TRAIN_EEGS = DATA / 'train_eegs'
+TEST_EEGS = DATA / 'test_eegs'
 
-BATCH_SIZE = 100
+EEG_SAMPLE_RATE = 200  # Hz
+EEG_SECONDS = 50  # length of a labelled window
+EEG_WINDOW = EEG_SAMPLE_RATE * EEG_SECONDS  # samples per window
+
+TRAIN_ROWS = 100  # rows of train.csv to load

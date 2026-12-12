@@ -1,28 +1,41 @@
 #!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
 
-if [ ! -d venv ]; then
-        python -m venv venv
+COMPETITION=hms-harmful-brain-activity-classification
+ZIP="$COMPETITION.zip"
+
+if [ -d .venv ]; then
+    VENV=.venv
+else
+    VENV=venv
+    if [ ! -d "$VENV" ]; then
+        PYTHON="${PYTHON:-$(command -v python3.12 || command -v python3.11 || command -v python3 || command -v python || true)}"
+        [ -n "$PYTHON" ] || { echo "No Python found; set PYTHON=/path/to/python3.12" >&2; exit 1; }
+        "$PYTHON" -m venv "$VENV"
+    fi
 fi
 
-if [[ "$OSTYPE" == "linux-gnu"* ]] || [[ "$OSTYPE" == "darwin"* ]]; then
-        source venv/bin/activate
-elif [ "$OSTYPE" == "win32" ] || [ "$OSTYPE" == "msys" ]; then
-        source venv/Scripts/activate  
-else
-        echo "get a real operating system, tf is $OSTYPE"
-        exit 69
+source "$VENV/bin/activate" 2>/dev/null || source "$VENV/Scripts/activate"
+
+if ! python -c 'import sys; sys.exit(not (3, 9) <= sys.version_info[:2] <= (3, 12))'; then
+    echo "$VENV uses $(python -V); tensorflow needs Python 3.9-3.12. Delete $VENV and rerun (e.g. PYTHON=python3.12 ./make)." >&2
+    exit 1
 fi
 
 pip -q install -r requirements.txt
-chmod 600 ~/.kaggle/kaggle.json
-kaggle competitions download -c hms-harmful-brain-activity-classification
 
-if [ $# -eq 1 ] && [ "$1" == "-r" ]; then
-    rm hms-harmful-brain-activity-classification.zip
+[ ! -f ~/.kaggle/kaggle.json ] || chmod 600 ~/.kaggle/kaggle.json
+
+if [ -f data/.complete ]; then
+    echo "data/ already extracted, skipping download"
+else
+    [ -f "$ZIP" ] || kaggle competitions download -c "$COMPETITION"
+    mkdir -p data
+    unzip -q -o "$ZIP" -d data || { rm -f "$ZIP"; echo "Removed corrupt $ZIP; rerun ./make" >&2; exit 1; }
+    touch data/.complete
 fi
 
-echo logs > .gitignore
-echo X_train_list.npy >> .gitignore
-echo hms-harmful-brain-activity-classification.zip >> .gitignore
-echo data >> .gitignore
-echo venv >> .gitignore
+if [ "${1:-}" == "-r" ]; then
+    rm -f "$ZIP"
+fi

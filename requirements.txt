@@ -5,7 +5,9 @@ tensorflow~=2.18.0
 keras
 matplotlib~=3.9.2
 kaggle
+six
 pyarrow
 scipy~=1.13.1
 manim
 seaborn
+pytest

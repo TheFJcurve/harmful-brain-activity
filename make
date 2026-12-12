@@ -10,7 +10,7 @@ if [ -d .venv ]; then
 else
     VENV=venv
     if [ ! -d "$VENV" ]; then
-        PYTHON="${PYTHON:-$(command -v python3.12 || command -v python3.11 || command -v python3 || command -v python || true)}"
+        PYTHON="${PYTHON:-$(command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3 || command -v python || true)}"
         [ -n "$PYTHON" ] || { echo "No Python found; set PYTHON=/path/to/python3.12" >&2; exit 1; }
         "$PYTHON" -m venv "$VENV"
     fi
@@ -18,8 +18,8 @@ fi
 
 source "$VENV/bin/activate" 2>/dev/null || source "$VENV/Scripts/activate"
 
-if ! python -c 'import sys; sys.exit(not (3, 9) <= sys.version_info[:2] <= (3, 12))'; then
-    echo "$VENV uses $(python -V); tensorflow needs Python 3.9-3.12. Delete $VENV and rerun (e.g. PYTHON=python3.12 ./make)." >&2
+if ! python -c 'import sys; sys.exit(not (3, 10) <= sys.version_info[:2] <= (3, 12))'; then
+    echo "$VENV uses $(python -V); this project needs Python 3.10-3.12. Delete $VENV and rerun (e.g. PYTHON=python3.12 ./make)." >&2
     exit 1
 fi
 

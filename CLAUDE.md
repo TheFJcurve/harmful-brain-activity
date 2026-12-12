@@ -4,32 +4,41 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification). It predicts the distribution of expert votes over 6 classes (seizure, LPD, GPD, LRDA, GRDA, other) for 50-second EEG windows. The model is a Keras network trained on FFT magnitudes of the EEG.
+An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification), growing into a service. It predicts the distribution of expert votes over 6 classes (seizure, LPD, GPD, LRDA, GRDA, other) for 50-second EEG windows, from band-power features per brain region, with LightGBM.
+
+The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slice 1 (features, split, LightGBM baseline) is what exists now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
 
 ## Commands
 
 ```bash
-./make [-r]                 # venv + requirements + download/extract data into data/ (-r deletes the zip)
-python main.py              # train on TRAIN_ROWS rows of train.csv, then predict the first test EEG
-pytest                      # tests (synthetic data, no download needed)
-pytest test_data_setup.py::test_get_input_data   # single test
-tensorboard --logdir logs   # training runs are logged to logs/run_<timestamp>
-cd EEG_Research && ./convert-jupyter.sh   # re-execute EEG_Research.ipynb and export it to PDF
+./make [-r]                          # venv + requirements + download/extract data into data/
+python -m eeg.dataset                # write splits.csv (once) + data/features_v<N>.parquet
+python -m eeg.train                  # train LightGBM on train, early-stop/report on val, log to MLflow
+python -m eeg.train --sharpness 0    # same without confidence weighting (ablation)
+python -m eeg.train --evaluate-test RUN_ID   # test KL for a run; refuses a second time
+pytest                               # synthetic-data tests, no download needed
+pytest tests/test_features.py::test_10hz_sine_lands_in_alpha   # single test
+mlflow ui --backend-store-uri sqlite:///mlflow.db
 ```
 
-- `make` is a **bash script**, not a Makefile. Run it as `./make`; bare `make` invokes GNU make and fails. It skips the download once `data/.complete` exists, so after extracting the data by hand, `touch data/.complete`.
-- Use Python 3.9–3.12 (`tensorflow~=2.18.0`). The system `python` here is 3.14. `make` prefers `python3.12` and refuses a venv on any other version.
-- Kaggle credentials live in `~/.kaggle/access_token` or `~/.kaggle/kaggle.json`. The kaggle package needs `six` but doesn't declare it, so `six` is in `requirements.txt`. For a uv tool install, use `uv tool install kaggle --with six`.
+- `make` is a **bash script**, not a Makefile. Run it as `./make`. It skips the download once `data/.complete` exists, so after extracting by hand, `touch data/.complete`.
+- Use the repo's `venv/` (Python 3.12). The system `python` is 3.14, and `tensorflow~=2.18.0` needs ≤ 3.12.
+- `numpy` is pinned to 1.26 for TensorFlow, so `pyarrow` must stay below 20, because pyarrow 20+ needs NumPy 2.
+- The kaggle package needs `six` but doesn't declare it. For a uv tool install, use `uv tool install kaggle --with six`.
+- Set `MLFLOW_DISABLE_AGENT_HINT=1` to silence MLflow's startup hint.
 
-## Architecture
+## Architecture (Slice 1)
 
-Three modules, wired together in `main.py`'s `__main__` block:
+- `eeg/features.py` is the single feature implementation. Training uses it now, and the service's featurize task will use it later.
+  - `clean()` maps the 19 electrodes to the 18-derivation double banana, then band-pass and notch filters the **whole recording once**.
+  - `recording_features(recording_df, offsets_seconds)` slices 50 s windows from the cleaned signal and calls `window_features`, which is vectorised over windows.
+  - Output column order is `FEATURE_NAMES` (534). This includes `center_*` band powers on the central 10 s, which is the span the experts labelled.
+  - Any change to the numbers must bump `FEATURE_VERSION`, which names the feature file and is checked by `--evaluate-test`.
+- `eeg/dataset.py`:
+  - `make_splits` assigns each **patient** to train/val/test (70/15/15), stratified by their majority-vote class. `splits.csv` is committed and must never be regenerated.
+  - `build_features` reads each `train_eegs/<eeg_id>.parquet` once, in a process pool.
+  - `load(splits)` joins features with the splits.
+- `eeg/train.py` handles soft labels with a hard-label objective. `expand` duplicates each row once per voted class, weighted by its vote share, so multiclass log loss equals cross-entropy against the vote distribution. `kl_divergence` is the competition metric. `dataset.confidence_weight` scales each window by e^(sharpness × min(votes,20)/20 × agreement), normalised to mean 1. It is applied to both the training set and the early-stopping validation set. The `val_kl_weighted` metric always uses the default sharpness, so runs stay comparable. The MLflow store is `sqlite:///mlflow.db`, with artifacts in `mlruns/`, both gitignored.
+- The test split is read only by `--evaluate-test`. Don't use it for tuning.
 
-1. `config.py` holds paths resolved from the repo root (`data/`, `logs/`) and the window constants: `EEG_WINDOW` = 200 Hz × 50 s = 10000 samples.
-2. `data_setup.py` builds the data pipeline:
-   - `eeg_window(eeg_df, offset_seconds)` slices one labelled window as `(20 channels, 10000)` float32 and zeroes NaNs. The recordings contain NaNs. If the window runs past the end of the recording, it raises an error.
-   - `eeg_features(window)` computes per-channel `|rfft|`, shape `(20, 5001)`. This is the model's input.
-   - `get_input_data(n)` groups train rows by `eeg_id`, so each parquet file is read once even though many rows share a recording. It returns the features and the `VOTE_COLS` votes normalised so each row sums to 1.
-3. `main.py` builds a Flatten → Dense/Dropout stack with a 6-way softmax, trained with KL-divergence loss (the competition metric) and a 20 % validation split. EarlyStopping and ReduceLROnPlateau watch `val_loss`. Training and prediction share `eeg_window` + `eeg_features`, so the features always match. Each test recording is exactly one 50 s window.
-
-Spectrograms (`train_spectrograms/`, `test_spectrograms/`) are downloaded but not used yet. `EEG_Research/` is an exploratory notebook with its own sample parquet files, and the training pipeline doesn't depend on it.
+`EEG_Research/` is an exploratory notebook with its own sample files. Spectrograms in `data/*_spectrograms/` are unused.

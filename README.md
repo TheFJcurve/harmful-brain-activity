@@ -1,10 +1,10 @@
 # Harmful Brain Activity
 
-An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification). It classifies 50-second EEG windows into six classes: seizure, LPD, GPD, LRDA, GRDA, and other. The model is a Keras network trained on Fourier-transformed EEG signals.
+An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification). It predicts how experts would vote across six patterns (seizure, LPD, GPD, LRDA, GRDA, other) for 50-second EEG windows, using band-power features per brain region and a LightGBM model.
 
 ## Requirements
 
-- **Python 3.9–3.12.** TensorFlow 2.18 doesn't support newer versions.
+- **Python 3.10–3.12.** The code needs 3.10+, and TensorFlow 2.18 doesn't support newer than 3.12.
 - A Kaggle account. You must have accepted the competition rules on the [competition page](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification/rules).
 
 ## Setup
@@ -47,25 +47,47 @@ unzip hms-harmful-brain-activity-classification.zip -d data
 
 ```bash
 source venv/bin/activate
-python main.py
+python -m eeg.dataset                      # once: patient split + feature table (a few minutes)
+python -m eeg.train                        # train LightGBM, report validation KL, log to MLflow
+python -m eeg.train --sharpness 0          # same, without confidence weighting
+python -m eeg.train --evaluate-test RUN_ID # final test score for one run (allowed once per run)
+mlflow ui --backend-store-uri sqlite:///mlflow.db   # browse runs at http://127.0.0.1:5000
 ```
 
-This loads the first `TRAIN_ROWS` rows of `train.csv` (set in `config.py`), trains the model, and prints the predicted class probabilities for the first test EEG. Training runs are logged for TensorBoard:
-
-```bash
-tensorboard --logdir logs
-```
+- `eeg.dataset` writes `splits.csv` the first time and never overwrites it. It assigns every patient to train (70 %), validation (15 %) or test (15 %), so no patient's windows appear in two sets. The file is committed so the split never changes.
+- The feature table is `data/features_v<N>.parquet`, one row per `train.csv` row with 534 features. Changing the feature code means bumping `FEATURE_VERSION` in `eeg/features.py`, which gives a new file name.
+- Training uses only the train and validation patients. The test split is read only by `--evaluate-test`, which refuses to score the same run twice.
 
 Run the tests with `pytest`. They use synthetic data, so no download is needed.
 
+## How it works
+
+Each 50-second window is turned into a "brain-wave decomposition" per region:
+
+1. **Bipolar montage:** the 19 scalp electrodes become 18 derivations along the standard double-banana chains (left/right temporal, left/right parasagittal, central).
+2. **Filtering:** 0.5–50 Hz band-pass plus a 60 Hz notch, applied once to the whole recording.
+3. **Spectrum:** Welch power spectrum (2-second FFT segments, averaged).
+4. **Features:**
+   - log and relative power in the delta, theta, alpha, beta and gamma bands for every derivation
+   - left/right asymmetry between mirrored derivations
+   - theta/alpha, delta/alpha and slow/fast power ratios
+   - coherence between region pairs, across and within hemispheres
+   - log and relative band power of the central 10 seconds again on their own, since that is the part the experts labelled
+
+A LightGBM model predicts the experts' vote distribution over the six classes. It is trained with soft labels and scored with KL divergence, the competition metric.
+
+Windows are weighted by how much their votes can be trusted. A window's confidence is (number of votes, capped at 20, ÷ 20) × agreement, where agreement runs from 0 for an even split to 1 for a unanimous vote. Its weight is e^(3 × confidence), so a window with 20 unanimous votes counts about 20 times as much as one with a single vote or an even split. Validation reports KL on all windows, confidence-weighted, and on windows with 10+ votes.
+
 ## Project layout
 
-| File | Purpose |
+| Path | Purpose |
 |---|---|
-| `config.py` | Data paths and window constants (200 Hz, 50 s windows) |
-| `data_setup.py` | EEG windowing, FFT-magnitude features, and training data loading |
-| `main.py` | Model definition, training, and prediction |
-| `test_data_setup.py` | Tests for the data pipeline |
+| `eeg/config.py` | Paths and window constants (200 Hz, 50 s windows) |
+| `eeg/features.py` | Montage, filtering and band-power features (shared by training and, later, the service) |
+| `eeg/dataset.py` | Vote labels, the patient split, and the feature-table builder |
+| `eeg/train.py` | LightGBM training, the KL metric, and the one-time test evaluation |
+| `splits.csv` | Fixed patient → train/val/test assignment |
+| `tests/` | Tests on synthetic signals |
 | `EEG_Research/` | Exploratory notebook with sample data and reference images |
 
 ## EEG_Research notebook

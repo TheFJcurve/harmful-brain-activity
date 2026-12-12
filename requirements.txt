@@ -6,8 +6,10 @@ keras
 matplotlib~=3.9.2
 kaggle
 six
-pyarrow
+pyarrow<20
 scipy~=1.13.1
 manim
 seaborn
 pytest
+lightgbm
+mlflow>=3

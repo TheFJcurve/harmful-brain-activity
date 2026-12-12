@@ -6,3 +6,5 @@ hms-harmful-brain-activity-classification.zip
 *.kaggle-partial
 __pycache__
 .pytest_cache
+mlflow.db
+mlruns

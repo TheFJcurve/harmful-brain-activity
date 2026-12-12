@@ -18,6 +18,7 @@ x-app: &app
 
 services:
   db:
+    container_name: eeg-db
     image: timescale/timescaledb:latest-pg16
     restart: unless-stopped
     environment:
@@ -33,10 +34,12 @@ services:
       retries: 30
 
   redis:
+    container_name: eeg-redis
     image: redis:7-alpine
     restart: unless-stopped
 
   s3:
+    container_name: eeg-s3
     image: chrislusf/seaweedfs:4.00
     restart: unless-stopped
     command: server -dir=/data -s3 -s3.config=/etc/s3.json
@@ -48,6 +51,7 @@ services:
       retries: 40
 
   init:
+    container_name: eeg-init
     <<: *app
     restart: "no"
     command: python -m app.cli init
@@ -56,6 +60,7 @@ services:
       s3: { condition: service_healthy }
 
   mlflow:
+    container_name: eeg-mlflow
     <<: *app
     command: >-
       mlflow server --host 0.0.0.0 --port 5000
@@ -71,20 +76,24 @@ services:
       init: { condition: service_completed_successfully }
 
   api:
+    container_name: eeg-api
     <<: *app
     command: uvicorn app.api:app --host 0.0.0.0 --port 8000 --no-access-log
     ports: ["127.0.0.1:8000:8000"]
 
   worker:
+    container_name: eeg-worker
     <<: *app
     command: celery -A app.tasks worker --concurrency 4 --events --loglevel INFO
     extra_hosts: ["host.docker.internal:host-gateway"]
 
   beat:
+    container_name: eeg-beat
     <<: *app
     command: celery -A app.tasks beat --loglevel INFO --schedule /tmp/celerybeat-schedule
 
   celery-exporter:
+    container_name: eeg-celery-exporter
     image: danihodovic/celery-exporter:latest
     restart: unless-stopped
     environment:

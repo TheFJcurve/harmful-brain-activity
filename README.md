@@ -101,7 +101,7 @@ With the key in `X-API-Key`:
 
 Each webhook carries `X-EEG-Signature: t=<unix time>,v1=<hex HMAC-SHA256(secret, "<t>." + body)>`. Failed deliveries are retried after 1 m, 5 m, 30 m, 2 h and 12 h.
 
-Interactive API docs are at http://localhost:8000/docs. For monitoring, an existing Prometheus joins the `eeg_default` network and scrapes `eeg-api-1:8000` and `eeg-celery-exporter-1:9808` (start this stack first, so that network exists). Logs are JSON lines on stdout, so Promtail ships them to Loki unchanged.
+Interactive API docs are at http://localhost:8000/docs. For monitoring, an existing Prometheus joins the `eeg_default` network and scrapes `eeg-api:8000` and `eeg-celery-exporter:9808` (start this stack first, so that network exists). Logs are JSON lines on stdout, so Promtail ships them to Loki unchanged.
 
 `EEG_API_URL=http://localhost:8000 pytest tests/test_e2e.py` runs an upload-to-webhook test against the stack. It needs `WEBHOOK_ALLOW_PRIVATE=1` and a promoted model.
 

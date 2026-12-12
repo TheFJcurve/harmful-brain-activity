@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification), growing into a service. It predicts the distribution of expert votes over 6 classes (seizure, LPD, GPD, LRDA, GRDA, other) for 50-second EEG windows, from band-power features per brain region, with LightGBM.
 
-The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slice 1 (features, split, LightGBM baseline) is what exists now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
+The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slices 1 (features, split, LightGBM baseline) and 2 (ingest service) exist now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
 
 ## Commands
 
@@ -19,6 +19,8 @@ python -m eeg.train --evaluate-test RUN_ID   # test KL for a run; refuses a seco
 pytest                               # synthetic-data tests, no download needed
 pytest tests/test_features.py::test_10hz_sine_lands_in_alpha   # single test
 mlflow ui --backend-store-uri sqlite:///mlflow.db
+WEBHOOK_ALLOW_PRIVATE=1 docker compose up -d --build              # Slice 2 stack
+EEG_API_URL=http://localhost:8000 pytest tests/test_e2e.py        # end to end; needs a promoted model
 ```
 
 - `make` is a **bash script**, not a Makefile. Run it as `./make`. It skips the download once `data/.complete` exists, so after extracting by hand, `touch data/.complete`.
@@ -42,3 +44,15 @@ mlflow ui --backend-store-uri sqlite:///mlflow.db
 - The test split is read only by `--evaluate-test`. Don't use it for tuning.
 
 `EEG_Research/` is an exploratory notebook with its own sample files. Spectrograms in `data/*_spectrograms/` are unused.
+
+## Architecture (Slice 2)
+
+- `app/services.py` holds all service logic as plain functions taking a psycopg connection. `api.py` (FastAPI) and `tasks.py` (Celery) are thin wrappers, so new endpoints and tasks call it rather than duplicating SQL.
+- The pool uses **autocommit**, so `with db.transaction()` is a real transaction. Group writes that must land together inside one.
+- `process_recording` looks up the `@production` model first (an MLflow outage raises, so the row stays `queued`), then claims the recording (`queued`, or `running` but untouched for 10 min → `running`). It featurizes 50 s windows at a 10 s stride with `eeg.features`, scores (a model with a different `feature_version` is refused), then `_finish` sets the status and queues `webhook_deliveries` rows in the same transaction. Inserts use `ON CONFLICT DO NOTHING`, and beat's `requeue_stuck` re-sends lost or abandoned jobs, so duplicates are harmless.
+- `ProcessingError` messages are shown to the uploader. Any other exception becomes a generic "internal error", and the traceback is logged only.
+- Webhooks use an outbox: `deliver_due` locks one due row at a time (`FOR UPDATE SKIP LOCKED`), and beat retries every 30 s. `check_webhook_url` blocks non-HTTP and non-public addresses, unless `WEBHOOK_ALLOW_PRIVATE=1` (dev only).
+- API keys are `eeg_<prefix>_<secret>`. Only the SHA-256 of the secret is stored.
+- Schema changes go in a new `migrations/versions/` file. `python -m app.cli init` (the `init` Compose service) applies them and creates the buckets.
+- psycopg_pool's `max_size` defaults to `min_size`. A request can hold two connections (the key check and the route), so keep `max_size` well above 1.
+- SeaweedFS replaces MinIO, because the `minio/minio` image is no longer published.

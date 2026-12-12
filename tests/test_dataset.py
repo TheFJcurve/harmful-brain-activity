@@ -24,7 +24,9 @@ def test_splits_are_disjoint_complete_and_stable():
 
 
 def test_vote_distribution_rows_sum_to_one():
-    assert np.allclose(vote_distribution(fake_train()[VOTE_COLS].to_numpy()).sum(axis=1), 1)
+    assert np.allclose(
+        vote_distribution(fake_train()[VOTE_COLS].to_numpy()).sum(axis=1), 1
+    )
 
 
 def test_kl_divergence():
@@ -53,11 +55,15 @@ def test_confidence_weight_needs_many_votes_and_agreement():
     assert np.isclose(w.mean(), 1)
     assert w[0] > w[4] > w[1] > w[3]
     assert np.isclose(w[2], w.min())  # an even split earns no trust however many voted
-    assert np.isclose(w[0] / w[2], np.exp(3))  # exponential: e^sharpness between the extremes
+    assert np.isclose(
+        w[0] / w[2], np.exp(3)
+    )  # exponential: e^sharpness between the extremes
 
 
 def test_expand_scales_rows_by_weight():
-    p = vote_distribution(np.array([[1, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]], dtype=float))
+    p = vote_distribution(
+        np.array([[1, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]], dtype=float)
+    )
     x = pd.DataFrame({"f": [0.0, 1.0]})
     ds = expand(x, p, np.array([2.0, 0.5])).construct()
     totals = pd.Series(ds.get_weight()).groupby(ds.data["f"].to_numpy()).sum()

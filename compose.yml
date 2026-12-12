@@ -1,0 +1,102 @@
+name: eeg
+
+x-app: &app
+  build: .
+  image: eeg-app
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgresql://eeg:${POSTGRES_PASSWORD:-eeg}@db:5432/eeg
+    REDIS_URL: redis://redis:6379/0
+    S3_ENDPOINT: http://s3:8333
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY:-eeg}
+    S3_SECRET_KEY: ${S3_SECRET_KEY:-eeg-secret}
+    MLFLOW_TRACKING_URI: http://mlflow:5000
+    WEBHOOK_ALLOW_PRIVATE: ${WEBHOOK_ALLOW_PRIVATE:-0}
+  depends_on:
+    init: { condition: service_completed_successfully }
+    redis: { condition: service_started }
+
+services:
+  db:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: eeg
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-eeg}
+      POSTGRES_DB: eeg
+    volumes:
+      - db:/var/lib/postgresql/data
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: pg_isready -U eeg -d eeg
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  s3:
+    image: chrislusf/seaweedfs:4.00
+    restart: unless-stopped
+    command: server -dir=/data -s3 -s3.config=/etc/s3.json
+    configs: [{ source: s3, target: /etc/s3.json }]
+    volumes: [s3:/data]
+    healthcheck:
+      test: wget -qO /dev/null http://127.0.0.1:8333/healthz
+      interval: 3s
+      retries: 40
+
+  init:
+    <<: *app
+    restart: "no"
+    command: python -m app.cli init
+    depends_on:
+      db: { condition: service_healthy }
+      s3: { condition: service_healthy }
+
+  mlflow:
+    <<: *app
+    command: >-
+      mlflow server --host 0.0.0.0 --port 5000
+      --backend-store-uri postgresql+psycopg://eeg:${POSTGRES_PASSWORD:-eeg}@db:5432/mlflow
+      --artifacts-destination s3://mlflow
+      --allowed-hosts mlflow:5000,localhost:5000,127.0.0.1:5000
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://s3:8333
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-eeg}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-eeg-secret}
+    ports: ["127.0.0.1:5000:5000"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+
+  api:
+    <<: *app
+    command: uvicorn app.api:app --host 0.0.0.0 --port 8000 --no-access-log
+    ports: ["127.0.0.1:8000:8000"]
+
+  worker:
+    <<: *app
+    command: celery -A app.tasks worker --concurrency 4 --events --loglevel INFO
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+  beat:
+    <<: *app
+    command: celery -A app.tasks beat --loglevel INFO --schedule /tmp/celerybeat-schedule
+
+  celery-exporter:
+    image: danihodovic/celery-exporter:latest
+    restart: unless-stopped
+    environment:
+      CE_BROKER_URL: redis://redis:6379/0
+
+configs:
+  s3:
+    content: |
+      {"identities": [{"name": "eeg",
+        "credentials": [{"accessKey": "${S3_ACCESS_KEY:-eeg}", "secretKey": "${S3_SECRET_KEY:-eeg-secret}"}],
+        "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
+
+volumes:
+  db:
+  s3:

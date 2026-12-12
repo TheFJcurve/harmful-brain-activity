@@ -78,6 +78,33 @@ A LightGBM model predicts the experts' vote distribution over the six classes. I
 
 Windows are weighted by how much their votes can be trusted. A window's confidence is (number of votes, capped at 20, ÷ 20) × agreement, where agreement runs from 0 for an even split to 1 for a unanimous vote. Its weight is e^(3 × confidence), so a window with 20 unanimous votes counts about 20 times as much as one with a single vote or an even split. Validation reports KL on all windows, confidence-weighted, and on windows with 10+ votes.
 
+## Service
+
+The trained model is served by a Docker Compose stack: a FastAPI API, Celery workers on Redis, Postgres (TimescaleDB image), SeaweedFS as the S3 store for uploads and MLflow artifacts, and an MLflow server. All ports bind to 127.0.0.1.
+
+```bash
+docker compose up -d --build                         # add WEBHOOK_ALLOW_PRIVATE=1 to test webhooks against localhost
+MLFLOW_TRACKING_URI=http://localhost:5000 python -m eeg.train   # train into the server
+docker compose exec worker python -m app.cli promote RUN_ID     # serve that model
+docker compose exec worker python -m app.cli create-key you@example.com
+```
+
+With the key in `X-API-Key`:
+
+| Request | Does |
+|---|---|
+| `POST /v1/recordings` (multipart `file`, Kaggle-style parquet) | Stores it and queues processing; returns `202 {id}` |
+| `GET /v1/recordings/{id}` | Status: `queued`, `running`, `completed` or `failed` (with `error`) |
+| `GET /v1/recordings/{id}/predictions` | Class probabilities for each 50 s window, every 10 s |
+| `POST /v1/webhooks {url, events?}` | Calls `url` on `recording.completed` / `recording.failed`; returns the signing secret once |
+| `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` | List or remove webhooks |
+
+Each webhook carries `X-EEG-Signature: t=<unix time>,v1=<hex HMAC-SHA256(secret, "<t>." + body)>`. Failed deliveries are retried after 1 m, 5 m, 30 m, 2 h and 12 h.
+
+Interactive API docs are at http://localhost:8000/docs. For monitoring, an existing Prometheus joins the `eeg_default` network and scrapes `eeg-api-1:8000` and `eeg-celery-exporter-1:9808` (start this stack first, so that network exists). Logs are JSON lines on stdout, so Promtail ships them to Loki unchanged.
+
+`EEG_API_URL=http://localhost:8000 pytest tests/test_e2e.py` runs an upload-to-webhook test against the stack. It needs `WEBHOOK_ALLOW_PRIVATE=1` and a promoted model.
+
 ## Project layout
 
 | Path | Purpose |
@@ -86,6 +113,9 @@ Windows are weighted by how much their votes can be trusted. A window's confiden
 | `eeg/features.py` | Montage, filtering and band-power features (shared by training and, later, the service) |
 | `eeg/dataset.py` | Vote labels, the patient split, and the feature-table builder |
 | `eeg/train.py` | LightGBM training, the KL metric, and the one-time test evaluation |
+| `app/` | The service: `services.py` (all logic), `api.py` (routes), `tasks.py` (Celery), `cli.py` (init, keys, promote) |
+| `migrations/` | Database schema (Alembic) |
+| `compose.yml`, `Dockerfile` | The local service stack |
 | `splits.csv` | Fixed patient → train/val/test assignment |
 | `tests/` | Tests on synthetic signals |
 | `EEG_Research/` | Exploratory notebook with sample data and reference images |

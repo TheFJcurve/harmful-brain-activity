@@ -58,12 +58,11 @@ def _scores(prefix: str, votes: np.ndarray, q: np.ndarray) -> dict[str, float]:
 
 
 def _mlflow_setup() -> None:
-    mlflow.set_tracking_uri(
-        os.environ.get("MLFLOW_TRACKING_URI", f"sqlite:///{MLFLOW_DB}")
-    )
+    server = os.environ.get("MLFLOW_TRACKING_URI")
+    mlflow.set_tracking_uri(server or f"sqlite:///{MLFLOW_DB}")
     if mlflow.get_experiment_by_name(EXPERIMENT) is None:
         mlflow.create_experiment(
-            EXPERIMENT, artifact_location=MLFLOW_ARTIFACTS.as_uri()
+            EXPERIMENT, artifact_location=None if server else MLFLOW_ARTIFACTS.as_uri()
         )
     mlflow.set_experiment(EXPERIMENT)
 

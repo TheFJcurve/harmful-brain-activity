@@ -1,17 +1,29 @@
 name: eeg
 
+x-env: &env
+  DATABASE_URL: postgresql://eeg:${POSTGRES_PASSWORD:?set in .env}@db:5432/eeg
+  REDIS_URL: redis://redis:6379/0
+  S3_ENDPOINT: http://s3:8333
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set in .env}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?set in .env}
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+
+x-secrets: &secrets
+  API_KEY_PEPPER: ${API_KEY_PEPPER:?set in .env}
+  DATA_KEY: ${DATA_KEY:?set in .env}
+
+x-hardened: &hardened
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
 x-app: &app
+  <<: *hardened
   build: .
   image: eeg-app
   restart: unless-stopped
-  environment:
-    DATABASE_URL: postgresql://eeg:${POSTGRES_PASSWORD:-eeg}@db:5432/eeg
-    REDIS_URL: redis://redis:6379/0
-    S3_ENDPOINT: http://s3:8333
-    S3_ACCESS_KEY: ${S3_ACCESS_KEY:-eeg}
-    S3_SECRET_KEY: ${S3_SECRET_KEY:-eeg-secret}
-    MLFLOW_TRACKING_URI: http://mlflow:5000
-    WEBHOOK_ALLOW_PRIVATE: ${WEBHOOK_ALLOW_PRIVATE:-0}
+  environment: *env
   depends_on:
     init: { condition: service_completed_successfully }
     redis: { condition: service_started }
@@ -21,13 +33,13 @@ services:
     container_name: eeg-db
     image: timescale/timescaledb:latest-pg16
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
     environment:
       POSTGRES_USER: eeg
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-eeg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
       POSTGRES_DB: eeg
     volumes:
-      - db:/var/lib/postgresql/data
-    ports: ["127.0.0.1:5432:5432"]
+      - ./postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: pg_isready -U eeg -d eeg
       interval: 2s
@@ -37,14 +49,17 @@ services:
     container_name: eeg-redis
     image: redis:7-alpine
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
 
   s3:
     container_name: eeg-s3
     image: chrislusf/seaweedfs:4.00
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
     command: server -dir=/data -s3 -s3.config=/etc/s3.json
     configs: [{ source: s3, target: /etc/s3.json }]
-    volumes: [s3:/data]
+    volumes:
+      - ./seaweedfs_data:/data
     healthcheck:
       test: wget -qO /dev/null http://127.0.0.1:8333/healthz
       interval: 3s
@@ -64,14 +79,14 @@ services:
     <<: *app
     command: >-
       mlflow server --host 0.0.0.0 --port 5000
-      --backend-store-uri postgresql+psycopg://eeg:${POSTGRES_PASSWORD:-eeg}@db:5432/mlflow
+      --backend-store-uri postgresql+psycopg://eeg:${POSTGRES_PASSWORD:?set in .env}@db:5432/mlflow
       --artifacts-destination s3://mlflow
-      --allowed-hosts mlflow:5000,localhost:5000,127.0.0.1:5000
+      --allowed-hosts mlflow:5000,localhost:5000,127.0.0.1:5000,mlflow.tail.sargun.ca
     environment:
       MLFLOW_S3_ENDPOINT_URL: http://s3:8333
-      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-eeg}
-      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-eeg-secret}
-    ports: ["127.0.0.1:5000:5000"]
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set in .env}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set in .env}
+    networks: [default, proxy]
     depends_on:
       init: { condition: service_completed_successfully }
 
@@ -79,13 +94,20 @@ services:
     container_name: eeg-api
     <<: *app
     command: uvicorn app.api:app --host 0.0.0.0 --port 8000 --no-access-log
-    ports: ["127.0.0.1:8000:8000"]
+    environment: { <<: [*env, *secrets] }
+    networks: [default, proxy, monitoring]
 
-  worker:
+  worker:  # processes recordings, no internet
     container_name: eeg-worker
     <<: *app
-    command: celery -A app.tasks worker --concurrency 4 --events --loglevel INFO
-    extra_hosts: ["host.docker.internal:host-gateway"]
+    command: celery -A app.tasks worker --queues celery --concurrency 4 --events --loglevel INFO
+    environment: { <<: [*env, *secrets] }
+
+  webhooks:  # the only container with internet; never sees recordings or keys
+    container_name: eeg-webhooks
+    <<: *app
+    command: celery -A app.tasks worker --queues webhooks --concurrency 2 --events --loglevel INFO
+    networks: [default, egress]
 
   beat:
     container_name: eeg-beat
@@ -94,18 +116,29 @@ services:
 
   celery-exporter:
     container_name: eeg-celery-exporter
+    <<: *hardened
     image: danihodovic/celery-exporter:latest
     restart: unless-stopped
     environment:
       CE_BROKER_URL: redis://redis:6379/0
+    networks: [default, monitoring]
 
 configs:
   s3:
     content: |
       {"identities": [{"name": "eeg",
-        "credentials": [{"accessKey": "${S3_ACCESS_KEY:-eeg}", "secretKey": "${S3_SECRET_KEY:-eeg-secret}"}],
+        "credentials": [{"accessKey": "${S3_ACCESS_KEY:?set in .env}", "secretKey": "${S3_SECRET_KEY:?set in .env}"}],
         "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
 
-volumes:
-  db:
-  s3:
+networks:
+  default:
+    name: eeg_internal
+    internal: true
+  proxy:
+    name: eeg_proxy
+    internal: true
+  monitoring:
+    name: eeg_monitoring
+    internal: true
+  egress:
+    name: eeg_egress

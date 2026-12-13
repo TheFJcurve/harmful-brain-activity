@@ -20,7 +20,7 @@ pytest                               # synthetic-data tests, no download needed
 pytest tests/test_features.py::test_10hz_sine_lands_in_alpha   # single test
 mlflow ui --backend-store-uri sqlite:///mlflow.db
 WEBHOOK_ALLOW_PRIVATE=1 docker compose up -d --build              # Slice 2 stack
-EEG_API_URL=http://localhost:8000 pytest tests/test_e2e.py        # end to end; needs a promoted model
+EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py  # end to end; needs a promoted model
 ```
 
 - `make` is a **bash script**, not a Makefile. Run it as `./make`. It skips the download once `data/.complete` exists, so after extracting by hand, `touch data/.complete`.
@@ -47,12 +47,16 @@ EEG_API_URL=http://localhost:8000 pytest tests/test_e2e.py        # end to end; 
 
 ## Architecture (Slice 2)
 
-- `app/services.py` holds all service logic as plain functions taking a psycopg connection. `api.py` (FastAPI) and `tasks.py` (Celery) are thin wrappers, so new endpoints and tasks call it rather than duplicating SQL.
+- `app/services/` holds all service logic as plain functions taking a psycopg connection, one module per area: `keys`, `recordings` (store, read, delete, purge), `processing` (featurize, score, finish), `webhooks`, `limits` and `storage` (S3 client, AES-GCM). `api.py` (FastAPI) and `tasks.py` (Celery) are thin wrappers, so new endpoints and tasks call it rather than duplicating SQL.
 - The pool uses **autocommit**, so `with db.transaction()` is a real transaction. Group writes that must land together inside one.
 - `process_recording` looks up the `@production` model first (an MLflow outage raises, so the row stays `queued`), then claims the recording (`queued`, or `running` but untouched for 10 min → `running`). It featurizes 50 s windows at a 10 s stride with `eeg.features`, scores (a model with a different `feature_version` is refused), then `_finish` sets the status and queues `webhook_deliveries` rows in the same transaction. Inserts use `ON CONFLICT DO NOTHING`, and beat's `requeue_stuck` re-sends lost or abandoned jobs, so duplicates are harmless.
+- Uploads are parsed and validated in the API by `app/ingest.py` (Parquet in the Kaggle layout, or EDF). Header sizes are checked before decoding. Only the canonical signal is stored: float32 (19, n) at 200 Hz in µV, `np.save`'d and AES-GCM encrypted with the recording id as associated data (`storage.encrypt`, key `DATA_KEY`). The worker only decrypts and loads it, and never parses user files. `InvalidUpload` messages go back to the uploader as 422.
 - `ProcessingError` messages are shown to the uploader. Any other exception becomes a generic "internal error", and the traceback is logged only.
-- Webhooks use an outbox: `deliver_due` locks one due row at a time (`FOR UPDATE SKIP LOCKED`), and beat retries every 30 s. `check_webhook_url` blocks non-HTTP and non-public addresses, unless `WEBHOOK_ALLOW_PRIVATE=1` (dev only).
-- API keys are `eeg_<prefix>_<secret>`. Only the SHA-256 of the secret is stored.
+- Webhooks use an outbox: `deliver_due` locks one due row at a time (`FOR UPDATE SKIP LOCKED`), and beat retries every 30 s. `check_webhook_url` blocks non-HTTP and non-public addresses, unless `WEBHOOK_ALLOW_PRIVATE=1`, which only `compose.dev.yml` sets.
+- API keys are `eeg_<prefix>_<secret>`. Only an HMAC-SHA256 of the secret, keyed with `API_KEY_PEPPER`, is stored. Lookup goes by `prefix`, the primary key. Keys expire (`expires_at`, 90 days by default).
+- Rate limits are fixed-window counters in Redis (`limits.over_limit`), applied in `api._user` (per key and per user) and on upload. The values live in `app/config.py`.
+- Retention: beat runs `purge_expired` hourly and deletes recordings older than `RETENTION_DAYS`, including their S3 objects. `DELETE /v1/recordings/{id}` does the same for one recording.
 - Schema changes go in a new `migrations/versions/` file. `python -m app.cli init` (the `init` Compose service) applies them and creates the buckets.
 - psycopg_pool's `max_size` defaults to `min_size`. A request can hold two connections (the key check and the route), so keep `max_size` well above 1.
 - SeaweedFS replaces MinIO, because the `minio/minio` image is no longer published.
+- Networks: `eeg_internal`, `eeg_proxy` and `eeg_monitoring` are `internal: true`. Only `eeg_egress` reaches the internet, and only the `webhooks` worker (queue `webhooks`) is on it. It holds no `API_KEY_PEPPER` or `DATA_KEY`. App containers are `read_only`, with `cap_drop: ALL`. Nginx Proxy Manager joins `eeg_proxy` and Prometheus joins `eeg_monitoring`, both from `~/self-hosting`. No host ports are published.

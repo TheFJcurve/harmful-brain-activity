@@ -1,0 +1,8 @@
+services:
+  api:
+    environment:
+      WEBHOOK_ALLOW_PRIVATE: "1"
+  webhooks:
+    environment:
+      WEBHOOK_ALLOW_PRIVATE: "1"
+    extra_hosts: ["host.docker.internal:host-gateway"]

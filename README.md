@@ -80,30 +80,46 @@ Windows are weighted by how much their votes can be trusted. A window's confiden
 
 ## Service
 
-The trained model is served by a Docker Compose stack: a FastAPI API, Celery workers on Redis, Postgres (TimescaleDB image), SeaweedFS as the S3 store for uploads and MLflow artifacts, and an MLflow server. All ports bind to 127.0.0.1.
+The trained model is served by a Docker Compose stack: a FastAPI API, Celery workers on Redis, Postgres (TimescaleDB image), SeaweedFS as the S3 store for uploads and MLflow artifacts, and an MLflow server.
+
+No container publishes a host port. Every service sits on the internal network `eeg_internal`, which has no internet access. Only `eeg-api` and `eeg-mlflow` are reachable from outside the stack, through Nginx Proxy Manager on `eeg_proxy` (at https://eeg.tail.sargun.ca and https://mlflow.tail.sargun.ca). Prometheus scrapes `eeg-api:8000` and `eeg-celery-exporter:9808` over `eeg_monitoring`. Only `eeg-webhooks` can reach the internet (through `eeg_egress`), to send webhooks, and it holds no keys and never reads recordings. App containers run read-only, with all Linux capabilities dropped. Data lives in `./postgres_data` and `./seaweedfs_data`.
+
+Secrets come from `.env` (see `.env.example`); Compose refuses to start without them. Back up `.env`: without `DATA_KEY` the stored recordings can't be decrypted, and changing `API_KEY_PEPPER` invalidates every API key.
 
 ```bash
-docker compose up -d --build                         # add WEBHOOK_ALLOW_PRIVATE=1 to test webhooks against localhost
-MLFLOW_TRACKING_URI=http://localhost:5000 python -m eeg.train   # train into the server
-docker compose exec worker python -m app.cli promote RUN_ID     # serve that model
-docker compose exec worker python -m app.cli create-key you@example.com
+docker compose up -d --build
+docker compose -f compose.yml -f compose.dev.yml up -d  # test mode: webhooks may reach this machine
+MLFLOW_TRACKING_URI=https://mlflow.tail.sargun.ca python -m eeg.train   # train into the server
+docker exec eeg-worker python -m app.cli promote RUN_ID     # serve that model
+docker exec eeg-worker python -m app.cli create-key you@example.com [--days 90]   # keys expire
 ```
 
 With the key in `X-API-Key`:
 
 | Request | Does |
 |---|---|
-| `POST /v1/recordings` (multipart `file`, Kaggle-style parquet) | Stores it and queues processing; returns `202 {id}` |
+| `POST /v1/recordings` (multipart `file`) | Validates it, stores the signal encrypted and queues processing; returns `202 {id}`, or `422` with the reason |
+| `DELETE /v1/recordings/{id}` | Deletes the recording and everything derived from it |
 | `GET /v1/recordings/{id}` | Status: `queued`, `running`, `completed` or `failed` (with `error`) |
 | `GET /v1/recordings/{id}/predictions` | Class probabilities for each 50 s window, every 10 s |
 | `POST /v1/webhooks {url, events?}` | Calls `url` on `recording.completed` / `recording.failed`; returns the signing secret once |
 | `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` | List or remove webhooks |
 
+**Uploads** must be one of two formats, up to 100 MB and 4 hours:
+- **Parquet** in the Kaggle layout: one numeric column per electrode (`Fp1` … `O2`), 200 Hz, microvolts.
+- **EDF / EDF+ (continuous)**: the 19 electrodes, labelled like `Fp1`, `EEG FP1-REF` or `T7` (the 10-10 name for `T3`), at 100 Hz or more, in uV, mV or V. The signal is resampled to 200 Hz.
+
+Every file needs at least 50 s of data, no infinite values, no channel more than 75% missing, and plausible microvolt amplitudes. Only the extracted signal is kept, never the file: filenames and EDF patient fields are discarded. Stored signals are encrypted with AES-256-GCM, and everything is deleted after 30 days.
+
+**Limits** (HTTP `429` with `Retry-After`): 60 requests a minute per key and 120 per user, 20 uploads an hour, 1 GB of uploads a day, 3 recordings processing at once, and 5 webhooks per user.
+
 Each webhook carries `X-EEG-Signature: t=<unix time>,v1=<hex HMAC-SHA256(secret, "<t>." + body)>`. Failed deliveries are retried after 1 m, 5 m, 30 m, 2 h and 12 h.
 
-Interactive API docs are at http://localhost:8000/docs. For monitoring, an existing Prometheus joins the `eeg_default` network and scrapes `eeg-api:8000` and `eeg-celery-exporter:9808` (start this stack first, so that network exists). Logs are JSON lines on stdout, so Promtail ships them to Loki unchanged.
+Interactive API docs are at https://eeg.tail.sargun.ca/docs. Logs are JSON lines on stdout, so Promtail ships them to Loki unchanged. Start this stack before Prometheus and NPM, so the networks they join already exist.
 
-`EEG_API_URL=http://localhost:8000 pytest tests/test_e2e.py` runs an upload-to-webhook test against the stack. It needs `WEBHOOK_ALLOW_PRIVATE=1` and a promoted model.
+`EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py` runs the end-to-end tests against the stack. They need test mode (`compose.dev.yml`) and a promoted model, and take about a minute because of the rate-limit test.
+
+Alert rules for Grafana live in `~/self-hosting/grafana/provisioning/alerting/eeg.yml`.
 
 ## Project layout
 
@@ -113,7 +129,7 @@ Interactive API docs are at http://localhost:8000/docs. For monitoring, an exist
 | `eeg/features.py` | Montage, filtering and band-power features (shared by training and, later, the service) |
 | `eeg/dataset.py` | Vote labels, the patient split, and the feature-table builder |
 | `eeg/train.py` | LightGBM training, the KL metric, and the one-time test evaluation |
-| `app/` | The service: `services.py` (all logic), `api.py` (routes), `tasks.py` (Celery), `cli.py` (init, keys, promote) |
+| `app/` | The service: `services/` (all logic, one module per area), `api.py` (routes), `tasks.py` (Celery), `cli.py` (init, keys, promote) |
 | `migrations/` | Database schema (Alembic) |
 | `compose.yml`, `Dockerfile` | The local service stack |
 | `splits.csv` | Fixed patient → train/val/test assignment |

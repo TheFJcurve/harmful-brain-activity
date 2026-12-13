@@ -8,3 +8,6 @@ __pycache__
 .pytest_cache
 mlflow.db
 mlruns
+postgres_data
+seaweedfs_data
+.env

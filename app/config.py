@@ -7,11 +7,23 @@ S3_ENDPOINT = os.environ.get("S3_ENDPOINT", "http://localhost:8333")
 S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY", "eeg")
 S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY", "eeg-secret")
 UPLOAD_BUCKET = "uploads"
-MLFLOW_BUCKET = "mlflow"  # also in compose.yml (--artifacts-destination)
+MLFLOW_BUCKET = "mlflow"
 
 MODEL_NAME = "eeg-band-power"
 MODEL_ALIAS = "production"
 
-MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "500")) * 1024 * 1024
-# Lets webhooks reach localhost/LAN addresses. Only for local development.
+API_KEY_PEPPER = os.environ.get("API_KEY_PEPPER", "")
+DATA_KEY = os.environ.get("DATA_KEY", "")
+
+API_KEY_DAYS = 90
+RETENTION_DAYS = 30
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+REQUESTS_PER_MINUTE_PER_KEY = 60
+REQUESTS_PER_MINUTE_PER_USER = 120
+UPLOADS_PER_HOUR = 20
+UPLOAD_BYTES_PER_DAY = 1024 * 1024 * 1024
+MAX_ACTIVE_RECORDINGS = 3
+MAX_WEBHOOKS = 5
+
 WEBHOOK_ALLOW_PRIVATE = os.environ.get("WEBHOOK_ALLOW_PRIVATE", "") == "1"

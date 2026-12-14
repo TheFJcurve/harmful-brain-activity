@@ -84,7 +84,7 @@ The trained model is served by a Docker Compose stack: a FastAPI API, Celery wor
 
 No container publishes a host port. Every service sits on the internal network `eeg_internal`, which has no internet access. Only `eeg-api` and `eeg-mlflow` are reachable from outside the stack, through Nginx Proxy Manager on `eeg_proxy` (at https://eeg.tail.sargun.ca and https://mlflow.tail.sargun.ca). Prometheus scrapes `eeg-api:8000` and `eeg-celery-exporter:9808` over `eeg_monitoring`. Only `eeg-webhooks` can reach the internet (through `eeg_egress`), to send webhooks, and it holds no keys and never reads recordings. App containers run read-only, with all Linux capabilities dropped. Data lives in `./postgres_data` and `./seaweedfs_data`.
 
-Secrets come from `.env` (see `.env.example`); Compose refuses to start without them. Back up `.env`: without `DATA_KEY` the stored recordings can't be decrypted, and changing `API_KEY_PEPPER` invalidates every API key.
+Secrets come from `.env`: copy `.env.example` and fill every value. Generate the passwords and `API_KEY_PEPPER` with `python3 -c "import secrets; print(secrets.token_hex(24))"`, and `DATA_KEY` with `python3 -c "import secrets, base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"`. Set `PUBLIC_ORIGIN` only if the viewer moves off `https://eeg.tail.sargun.ca`. Compose refuses to start without the secrets. Back up `.env`: without `DATA_KEY` the stored recordings can't be decrypted, and changing `API_KEY_PEPPER` invalidates every API key.
 
 ```bash
 docker compose up -d --build

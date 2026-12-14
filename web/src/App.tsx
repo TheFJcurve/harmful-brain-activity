@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Account } from "./Account";
 import { api, isProcessing, Recording, Unauthorized } from "./api";
-import { formatDate, formatTime, Status, Viewer } from "./Viewer";
+import { CLASSES, formatDate, formatTime, Status, Viewer } from "./Viewer";
 
 export function App() {
   const [recordings, setRecordings] = useState<Recording[] | "login" | null>(null);
@@ -210,6 +210,7 @@ function List({ recordings, onUpload }: { recordings: Recording[]; onUpload: () 
               <th>Uploaded</th>
               <th>Length</th>
               <th>Status</th>
+              <th>Strongest finding</th>
             </tr>
           </thead>
           <tbody>
@@ -222,6 +223,9 @@ function List({ recordings, onUpload }: { recordings: Recording[]; onUpload: () 
                 <td>
                   <Status status={r.status} />
                 </td>
+                <td>
+                  <TopFinding recording={r} />
+                </td>
               </tr>
             ))}
           </tbody>
@@ -231,5 +235,20 @@ function List({ recordings, onUpload }: { recordings: Recording[]; onUpload: () 
       )}
       <p className="muted small">Recordings are encrypted at rest and deleted automatically after 30 days.</p>
     </section>
+  );
+}
+
+function TopFinding({ recording }: { recording: Recording }) {
+  if (recording.status !== "completed" || !recording.top_class || recording.top_confidence === null) {
+    return <span className="muted">—</span>;
+  }
+  const finding = CLASSES[recording.top_class];
+  const percent = Math.round(recording.top_confidence * 100);
+  return (
+    <span className="finding" title={finding.name}>
+      <i style={{ background: finding.color }} />
+      {finding.label}
+      <span className="mono">{percent}%</span>
+    </span>
   );
 }

@@ -371,17 +371,20 @@ tr.link a {
   padding: 0;
   margin: 0.5rem 0 0.3rem;
 }
-.legend li {
+.legend li,
+.finding {
   display: flex;
   align-items: center;
   gap: 0.4rem;
 }
-.legend i {
+.legend i,
+.finding i {
   width: 0.8rem;
   height: 0.8rem;
   border-radius: 2px;
 }
-.legend .mono {
+.legend .mono,
+.finding .mono {
   color: var(--muted);
   min-width: 3ch;
 }

@@ -49,6 +49,8 @@ export type Recording = {
   status: "queued" | "running" | "completed" | "failed";
   error?: string | null;
   duration_s: number;
+  top_class: string | null;
+  top_confidence: number | null;
   created_at: string;
 };
 

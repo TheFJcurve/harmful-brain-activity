@@ -16,9 +16,7 @@ LEFT_OF = dict(zip(CHAINS["RL"] + CHAINS["RP"], CHAINS["LL"] + CHAINS["LP"]))
 
 def recording(seconds: int, make) -> pd.DataFrame:
     t = np.arange(seconds * EEG_SAMPLE_RATE) / EEG_SAMPLE_RATE
-    return pd.DataFrame(
-        {e: make(i, e, t) for i, e in enumerate(ELECTRODES)} | {"EKG": np.zeros_like(t)}
-    )
+    return pd.DataFrame({e: make(i, e, t) for i, e in enumerate(ELECTRODES)} | {"EKG": np.zeros_like(t)})
 
 
 def features(rec: pd.DataFrame, offsets=(0,)) -> pd.DataFrame:
@@ -27,18 +25,14 @@ def features(rec: pd.DataFrame, offsets=(0,)) -> pd.DataFrame:
 
 def test_shape_matches_names():
     rng = np.random.default_rng(0)
-    f = features(
-        recording(70, lambda i, e, t: rng.normal(size=t.size)), offsets=(0, 10, 20)
-    )
+    f = features(recording(70, lambda i, e, t: rng.normal(size=t.size)), offsets=(0, 10, 20))
     assert f.shape == (3, len(FEATURE_NAMES))
     assert len(set(FEATURE_NAMES)) == len(FEATURE_NAMES)
     assert np.isfinite(f.to_numpy()).all()
 
 
 def test_10hz_sine_lands_in_alpha():
-    f = features(
-        recording(50, lambda i, e, t: (1 + i) * 20 * np.sin(2 * np.pi * 10 * t))
-    )
+    f = features(recording(50, lambda i, e, t: (1 + i) * 20 * np.sin(2 * np.pi * 10 * t)))
     for d in DERIVATIONS:
         assert f[f"relpow_{d}_alpha"].item() > 0.95
 
@@ -70,6 +64,4 @@ def test_window_past_end_raises():
 
 
 def test_flat_recording_gives_finite_features():
-    assert np.isfinite(
-        recording_features(recording(50, lambda i, e, t: np.sin(t)), (0,))
-    ).all()
+    assert np.isfinite(recording_features(recording(50, lambda i, e, t: np.sin(t)), (0,))).all()

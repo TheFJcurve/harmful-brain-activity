@@ -1,80 +1,72 @@
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import numpy as np
+from sqlalchemy import ColumnElement, delete, func, select
 
 from app import config
+from app.models import Prediction, Recording
 from app.services.base import Repository
 from app.services.errors import Conflict, NotFound
 from app.services.storage import signals
 from eeg.config import EEG_SAMPLE_RATE
 from eeg.dataset import CLASSES
 
+PROCESSING = ("queued", "running")
+
 
 class Recordings(Repository):
-    def create(self, user_id: int, signal: np.ndarray) -> UUID:
+    def create(self, user_id: int, signal: np.ndarray) -> Recording:
         recording_id = uuid4()
         signals.save(recording_id, signal)
-        self.execute(
-            "INSERT INTO recordings (id, user_id, duration_s) VALUES (%s, %s, %s)",
-            recording_id, user_id, signal.shape[1] / EEG_SAMPLE_RATE,
-        )  # fmt: skip
-        return recording_id
-
-    def get(self, user_id: int, recording_id: UUID) -> dict:
-        row = self.one(
-            """SELECT id, status, error, duration_s, model_version, created_at, updated_at
-               FROM recordings WHERE id = %s AND user_id = %s""",
-            recording_id, user_id,
-        )  # fmt: skip
-        if row is None:
-            raise NotFound("recording not found")
-        return row
-
-    def for_user(self, user_id: int) -> list[dict]:
-        return self.all(
-            "SELECT id, status, duration_s, created_at FROM recordings WHERE user_id = %s ORDER BY created_at DESC LIMIT 200",
-            user_id,
+        recording = Recording(
+            id=recording_id,
+            user_id=user_id,
+            duration_s=signal.shape[1] / EEG_SAMPLE_RATE,
         )
+        self.db.add(recording)
+        self.db.flush()
+        return recording
+
+    def get(self, user_id: int, recording_id: UUID) -> Recording:
+        recording = self.db.get(Recording, recording_id)
+        if recording is None or recording.user_id != user_id:
+            raise NotFound("recording not found")
+        return recording
+
+    def for_user(self, user_id: int) -> list[Recording]:
+        query = select(Recording).where(Recording.user_id == user_id).order_by(Recording.created_at.desc()).limit(200)
+        return self.db.scalars(query).all()
 
     def active(self, user_id: int) -> int:
-        return self.count(
-            "SELECT 1 FROM recordings WHERE user_id = %s AND status IN ('queued', 'running')",
-            user_id,
+        return self.db.scalar(
+            select(func.count()).where(Recording.user_id == user_id, Recording.status.in_(PROCESSING))
         )
 
     def predictions(self, user_id: int, recording_id: UUID) -> dict:
         recording = self.get(user_id, recording_id)
-        if recording["status"] != "completed":
-            raise Conflict(f"recording is {recording['status']}")
-        version = recording["model_version"]
-        rows = self.all(
-            """SELECT window_start_s, probabilities FROM predictions
-               WHERE recording_id = %s AND model_version = %s ORDER BY window_start_s""",
-            recording_id, version,
-        )  # fmt: skip
-        windows = [
-            {
-                "window_start_s": r["window_start_s"],
-                **dict(zip(CLASSES, r["probabilities"])),
-            }
-            for r in rows
-        ]
-        return {"model_version": version, "windows": windows}
+        if recording.status != "completed":
+            raise Conflict(f"recording is {recording.status}")
+        rows = self.db.scalars(
+            select(Prediction)
+            .where(
+                Prediction.recording_id == recording_id,
+                Prediction.model_version == recording.model_version,
+            )
+            .order_by(Prediction.window_start_s)
+        )
+        windows = [{"window_start_s": p.window_start_s, **dict(zip(CLASSES, p.probabilities))} for p in rows]
+        return {"model_version": recording.model_version, "windows": windows}
 
     def delete(self, user_id: int, recording_id: UUID) -> None:
-        if not self.erase("id = %s AND user_id = %s", recording_id, user_id):
+        if not self.erase(Recording.id == recording_id, Recording.user_id == user_id):
             raise NotFound("recording not found")
 
     def purge_expired(self) -> None:
-        self.erase(
-            "created_at < now() - make_interval(days => %s)", config.RETENTION_DAYS
-        )
+        self.erase(Recording.created_at < func.now() - timedelta(days=config.RETENTION_DAYS))
 
-    def erase(self, where: str, *params) -> int:
-        ids = [
-            r["id"]
-            for r in self.all(f"SELECT id FROM recordings WHERE {where}", *params)
-        ]
+    def erase(self, *where: ColumnElement[bool]) -> int:
+        ids = self.db.scalars(select(Recording.id).where(*where)).all()
         signals.delete_many(ids)
-        self.execute("DELETE FROM recordings WHERE id = ANY(%s)", ids)
+        self.db.execute(delete(Recording).where(Recording.id.in_(ids)))
         return len(ids)

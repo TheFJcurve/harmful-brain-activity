@@ -17,9 +17,7 @@ from test_ingest import EDF_LABELS, edf, sine
 from app.services.webhooks import WebhookSender
 
 API = os.environ.get("EEG_API_URL")
-pytestmark = pytest.mark.skipif(
-    not API, reason="set EEG_API_URL to run against the Compose stack"
-)
+pytestmark = pytest.mark.skipif(not API, reason="set EEG_API_URL to run against the Compose stack")
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +50,12 @@ def new_key(days: int = 1, email: str | None = None) -> str:
 
 
 def upload(key: str, content: bytes, expect: int = 202) -> dict:
-    r = httpx.post(f"{API}/v1/recordings", headers={"X-API-Key": key}, files={"file": ("r", content)}, timeout=60)
+    r = httpx.post(
+        f"{API}/v1/recordings",
+        headers={"X-API-Key": key},
+        files={"file": ("r", content)},
+        timeout=60,
+    )
     assert r.status_code == expect, r.text
     return r.json()
 
@@ -71,7 +74,11 @@ def test_upload_to_signed_webhook_and_predictions(hooks):
     port, received = hooks
     key = new_key()
     headers = {"X-API-Key": key}
-    hook = httpx.post(f"{API}/v1/webhooks", headers=headers, json={"url": f"http://host.docker.internal:{port}/hook"})
+    hook = httpx.post(
+        f"{API}/v1/webhooks",
+        headers=headers,
+        json={"url": f"http://host.docker.internal:{port}/hook"},
+    )
     assert hook.status_code == 201, hook.text
     secret = hook.json()["secret"]
 
@@ -83,6 +90,10 @@ def test_upload_to_signed_webhook_and_predictions(hooks):
     predictions = httpx.get(f"{API}/v1/recordings/{good}/predictions", headers=headers).json()
     assert [w["window_start_s"] for w in predictions["windows"]] == list(range(0, 80, 10))
     assert all(abs(sum(v for k, v in w.items() if k != "window_start_s") - 1) < 1e-3 for w in predictions["windows"])
+    scored = httpx.get(f"{API}/v1/recordings/{good}", headers=headers).json()
+    highest_window_probability = max(v for w in predictions["windows"] for k, v in w.items() if k != "window_start_s")
+    assert scored["top_class"] in predictions["windows"][0]
+    assert abs(scored["top_confidence"] - highest_window_probability) < 1e-5
 
     from_edf = upload(key, edf(sine(256), EDF_LABELS, 256))["id"]
     assert wait_for_hook(received, secret, from_edf)["status"] == "completed"
@@ -111,15 +122,29 @@ def test_viewer_login_reads_only():
     assert "default-src 'self'" in page.headers["Content-Security-Policy"]
 
     with httpx.Client(base_url=API) as browser:
-        assert browser.post("/v1/session", headers={"Origin": API}, json={"email": email, "password": "wrong password!"}).status_code == 401
-        login = browser.post("/v1/session", headers={"Origin": API}, json={"email": email.upper(), "password": password})
+        assert (
+            browser.post(
+                "/v1/session",
+                headers={"Origin": API},
+                json={"email": email, "password": "wrong password!"},
+            ).status_code
+            == 401
+        )
+        login = browser.post(
+            "/v1/session",
+            headers={"Origin": API},
+            json={"email": email.upper(), "password": password},
+        )
         assert login.status_code == 204, login.text
         cookie = login.headers["set-cookie"]
         assert cookie.startswith("__Host-eeg_session=") and "HttpOnly" in cookie and "SameSite=strict" in cookie
         assert browser.post("/v1/session", json={"email": email, "password": password}).status_code == 403
 
         assert recording_id in [r["id"] for r in browser.get("/v1/recordings").json()]
-        signal = browser.get(f"/v1/recordings/{recording_id}/signal", params={"start_s": 50, "end_s": 70, "points": 100}).json()
+        signal = browser.get(
+            f"/v1/recordings/{recording_id}/signal",
+            params={"start_s": 50, "end_s": 70, "points": 100},
+        ).json()
         assert signal["start_s"] == 50 and len(signal["channels"]) == 19 and len(signal["data"][0]) == 100
         assert max(signal["data"][0]) == pytest.approx(40, abs=1)
 
@@ -140,7 +165,14 @@ def test_account_writes_need_the_viewer_origin():
     ours, sibling = {"Origin": API}, {"Origin": "https://grafana.tail.sargun.ca"}
 
     with httpx.Client(base_url=API) as browser:
-        assert browser.post("/v1/session", headers={"Origin": API}, json={"email": email, "password": password}).status_code == 204
+        assert (
+            browser.post(
+                "/v1/session",
+                headers={"Origin": API},
+                json={"email": email, "password": password},
+            ).status_code
+            == 204
+        )
         assert browser.get("/v1/me").json()["email"] == email
 
         assert browser.post("/v1/keys", json={"name": "x"}).status_code == 403
@@ -156,13 +188,23 @@ def test_account_writes_need_the_viewer_origin():
         assert browser.delete(f"/v1/keys/{key.split('_')[1]}", headers=ours).status_code == 204
         assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": key}).status_code == 401
 
-        wrong = {"current_password": "not it at all", "new_password": "another long password"}
+        wrong = {
+            "current_password": "not it at all",
+            "new_password": "another long password",
+        }
         assert browser.put("/v1/me/password", json=wrong, headers=ours).status_code == 403
         change = {"current_password": password, "new_password": "another long password"}
         assert browser.put("/v1/me/password", json=change, headers=ours).status_code == 204
         assert browser.get("/v1/me").status_code == 200
 
-        assert browser.post("/v1/me/delete", json={"password": "another long password"}, headers=ours).status_code == 204
+        assert (
+            browser.post(
+                "/v1/me/delete",
+                json={"password": "another long password"},
+                headers=ours,
+            ).status_code
+            == 204
+        )
         assert browser.get("/v1/me").status_code == 401
     assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": first_key}).status_code == 401
 
@@ -173,8 +215,10 @@ def test_expired_keys_are_refused():
 
 def test_webhooks_are_capped_per_user():
     headers = {"X-API-Key": new_key()}
-    codes = [httpx.post(f"{API}/v1/webhooks", headers=headers, json={"url": "https://example.com/hook"}).status_code
-             for _ in range(6)]  # fmt: skip
+    codes = [
+        httpx.post(f"{API}/v1/webhooks", headers=headers, json={"url": "https://example.com/hook"}).status_code
+        for _ in range(6)
+    ]
     assert codes == [201] * 5 + [422]
 
 

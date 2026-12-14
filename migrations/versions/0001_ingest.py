@@ -68,6 +68,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(
-        "DROP TABLE webhook_deliveries, webhooks, predictions, features, recordings, api_keys, users"
-    )
+    op.execute("DROP TABLE webhook_deliveries, webhooks, predictions, features, recordings, api_keys, users")

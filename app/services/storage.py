@@ -45,9 +45,7 @@ class ObjectStore:
     def delete_many(self, keys: list[UUID]) -> None:
         for start in range(0, len(keys), self.BATCH):
             objects = [{"Key": str(k)} for k in keys[start : start + self.BATCH]]
-            self.client().delete_objects(
-                Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True}
-            )
+            self.client().delete_objects(Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True})
 
 
 class EncryptedStore(ObjectStore):
@@ -65,9 +63,7 @@ class EncryptedStore(ObjectStore):
 
     def decrypt(self, key: UUID, blob: bytes) -> bytes:
         ciphertext = memoryview(blob)[self.NONCE_BYTES :]
-        return self.cipher().decrypt(
-            blob[: self.NONCE_BYTES], ciphertext, str(key).encode()
-        )
+        return self.cipher().decrypt(blob[: self.NONCE_BYTES], ciphertext, str(key).encode())
 
     def put(self, key: UUID, data: bytes) -> None:
         super().put(key, self.encrypt(key, data))
@@ -92,30 +88,20 @@ class SignalStore(EncryptedStore):
     def recently_viewed(self, recording_id: UUID) -> np.ndarray:
         return self.load(recording_id)
 
-    def view(
-        self, recording_id: UUID, start_s: float, end_s: float, points: int
-    ) -> dict:
-        return self.downsample(
-            self.recently_viewed(recording_id), start_s, end_s, points
-        )
+    def view(self, recording_id: UUID, start_s: float, end_s: float, points: int) -> dict:
+        return self.downsample(self.recently_viewed(recording_id), start_s, end_s, points)
 
     @staticmethod
-    def downsample(
-        signal: np.ndarray, start_s: float, end_s: float, points: int
-    ) -> dict:
+    def downsample(signal: np.ndarray, start_s: float, end_s: float, points: int) -> dict:
         seconds = signal.shape[1] / EEG_SAMPLE_RATE
-        first, last = (np.clip([start_s, end_s], 0, seconds) * EEG_SAMPLE_RATE).astype(
-            int
-        )
+        first, last = (np.clip([start_s, end_s], 0, seconds) * EEG_SAMPLE_RATE).astype(int)
         x = signal[:, first:last]
         step_s = 1 / EEG_SAMPLE_RATE
         bucket = -(-x.shape[1] // max(points // 2, 1))
         if bucket > 1:
             buckets = x[:, : x.shape[1] // bucket * bucket].reshape(len(x), -1, bucket)
             with warnings.catch_warnings(action="ignore"):
-                x = np.stack([np.nanmin(buckets, 2), np.nanmax(buckets, 2)], 2).reshape(
-                    len(x), -1
-                )
+                x = np.stack([np.nanmin(buckets, 2), np.nanmax(buckets, 2)], 2).reshape(len(x), -1)
             step_s = bucket / 2 / EEG_SAMPLE_RATE
         data = np.round(x, 1).astype(object)
         data[np.isnan(x)] = None

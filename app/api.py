@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Annotated, Literal
 from uuid import UUID
 
-import psycopg
 from fastapi import (
     Cookie,
     Depends,
@@ -19,10 +18,19 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, Field, HttpUrl
+from sqlalchemy.orm import Session
 
 from app import config, tasks
-from app.db import connection, setup_logging
+from app.db import session, setup_logging
 from app.ingest import parse_upload
+from app.schemas import (
+    ApiKeyOut,
+    NewApiKey,
+    NewWebhook,
+    ProfileOut,
+    RecordingOut,
+    WebhookOut,
+)
 from app.services.accounts import Accounts
 from app.services.errors import Forbidden, TooLarge, TooMany, Unauthorized, UserError
 from app.services.keys import ApiKeys
@@ -34,9 +42,7 @@ from app.services.webhooks import EVENTS, Webhooks
 setup_logging()
 log = logging.getLogger(__name__)
 app = FastAPI(title="EEG harmful brain activity")
-Instrumentator(should_group_status_codes=False).instrument(app).expose(
-    app, include_in_schema=False
-)
+Instrumentator(should_group_status_codes=False).instrument(app).expose(app, include_in_schema=False)
 
 SESSION_COOKIE = "__Host-eeg_session"
 COOKIE_FLAGS = {"httponly": True, "secure": True, "samesite": "strict"}
@@ -47,14 +53,8 @@ CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'no
 
 @app.middleware("http")
 async def browser_writes_need_the_viewer_origin(request: Request, call_next):
-    from_browser = (
-        SESSION_COOKIE in request.cookies or request.url.path == "/v1/session"
-    )
-    if (
-        request.method not in SAFE_METHODS
-        and from_browser
-        and request.headers.get("origin") != config.PUBLIC_ORIGIN
-    ):
+    from_browser = SESSION_COOKIE in request.cookies or request.url.path == "/v1/session"
+    if request.method not in SAFE_METHODS and from_browser and request.headers.get("origin") != config.PUBLIC_ORIGIN:
         return JSONResponse({"detail": "requests must come from the viewer"}, 403)
     return await call_next(request)
 
@@ -71,17 +71,15 @@ async def security_headers(request: Request, call_next):
 
 @app.exception_handler(UserError)
 def user_error(request: Request, error: UserError) -> JSONResponse:
-    return JSONResponse(
-        {"detail": str(error)}, error.status_code, headers=error.headers
-    )
+    return JSONResponse({"detail": str(error)}, error.status_code, headers=error.headers)
 
 
 def _db():
-    with connection() as db:
+    with session() as db:
         yield db
 
 
-DB = Annotated[psycopg.Connection, Depends(_db)]
+DB = Annotated[Session, Depends(_db, scope="function")]
 SessionCookie = Annotated[str, Cookie(alias=SESSION_COOKIE)]
 
 
@@ -114,9 +112,7 @@ class ViewerSession(Principal):
     session: str = ""
 
     @classmethod
-    def require(
-        cls, principal: Annotated[Principal, Depends(Principal.authenticate)]
-    ) -> "ViewerSession":
+    def require(cls, principal: Annotated[Principal, Depends(Principal.authenticate)]) -> "ViewerSession":
         if principal.session is None:
             raise Forbidden("log in to the viewer to manage your account")
         return cls(principal.user_id, principal.session)
@@ -149,9 +145,7 @@ def login(db: DB, request: Request, body: LoginIn, response: Response) -> None:
     token = Accounts(db).login(body.email, body.password)
     if token is None:
         raise Unauthorized("wrong email or password")
-    response.set_cookie(
-        SESSION_COOKIE, token, max_age=config.SESSION_DAYS * 86400, **COOKIE_FLAGS
-    )
+    response.set_cookie(SESSION_COOKIE, token, max_age=config.SESSION_DAYS * 86400, **COOKIE_FLAGS)
 
 
 @app.delete("/v1/session", status_code=204)
@@ -162,7 +156,7 @@ def logout(db: DB, response: Response, session: SessionCookie = "") -> None:
 
 
 @app.get("/v1/me")
-def get_me(db: DB, user: User) -> dict:
+def get_me(db: DB, user: User) -> ProfileOut:
     return Accounts(db).profile(user.user_id)
 
 
@@ -175,7 +169,7 @@ class ConfirmIn(BaseModel):
     password: str = Field(max_length=1024)
 
 
-def _confirm_password(db: psycopg.Connection, user: Principal, password: str) -> None:
+def _confirm_password(db: Session, user: Principal, password: str) -> None:
     limiter.check("password", user.user_id, config.LOGINS_PER_15_MINUTES, 900)
     Accounts(db).confirm_password(user.user_id, password)
 
@@ -204,13 +198,15 @@ class KeyIn(BaseModel):
 
 
 @app.get("/v1/keys")
-def list_keys(db: DB, user: Viewer) -> list[dict]:
+def list_keys(db: DB, user: Viewer) -> list[ApiKeyOut]:
     return ApiKeys(db).for_user(user.user_id)
 
 
 @app.post("/v1/keys", status_code=201)
-def create_key(db: DB, user: Viewer, body: KeyIn) -> dict:
-    return ApiKeys(db).create(user.user_id, body.name.strip(), body.days)
+def create_key(db: DB, user: Viewer, body: KeyIn) -> NewApiKey:
+    api_key, full_key = ApiKeys(db).create(user.user_id, body.name.strip(), body.days)
+    stored_fields = ApiKeyOut.model_validate(api_key).model_dump()
+    return NewApiKey(key=full_key, **stored_fields)
 
 
 @app.delete("/v1/keys/{prefix}", status_code=204)
@@ -219,7 +215,7 @@ def revoke_key(db: DB, user: Viewer, prefix: str) -> None:
 
 
 @app.get("/v1/recordings")
-def list_recordings(db: DB, user: User) -> list[dict]:
+def list_recordings(db: DB, user: User) -> list[RecordingOut]:
     return Recordings(db).for_user(user.user_id)
 
 
@@ -228,27 +224,25 @@ def upload_recording(db: DB, user: User, file: UploadFile) -> dict:
     if file.size is None or file.size > config.MAX_UPLOAD_BYTES:
         raise TooLarge(f"upload limit is {config.MAX_UPLOAD_BYTES // 2**20} MB")
     limiter.check("uploads", user.user_id, config.UPLOADS_PER_HOUR, 3600)
-    limiter.check(
-        "upload-bytes", user.user_id, config.UPLOAD_BYTES_PER_DAY, 86400, file.size
-    )
+    limiter.check("upload-bytes", user.user_id, config.UPLOAD_BYTES_PER_DAY, 86400, file.size)
     recordings = Recordings(db)
     if recordings.active(user.user_id) >= config.MAX_ACTIVE_RECORDINGS:
-        raise TooMany(
-            f"at most {config.MAX_ACTIVE_RECORDINGS} recordings can be processing at once"
-        )
-    recording_id = recordings.create(user.user_id, parse_upload(file.file.read()))
+        raise TooMany(f"at most {config.MAX_ACTIVE_RECORDINGS} recordings can be processing at once")
+    signal = parse_upload(file.file.read())
+    recording_id = recordings.create(user.user_id, signal).id
+    db.commit()
     try:
         tasks.process_recording.delay(str(recording_id))
     except Exception:
         log.exception(
-            "could not enqueue; the requeue job will pick it up",
+            "could not enqueue the recording, so requeue_stuck will resend it",
             extra={"recording_id": recording_id},
         )
     return {"id": recording_id, "status": "queued"}
 
 
 @app.get("/v1/recordings/{recording_id}")
-def get_recording(db: DB, user: User, recording_id: UUID) -> dict:
+def get_recording(db: DB, user: User, recording_id: UUID) -> RecordingOut:
     return Recordings(db).get(user.user_id, recording_id)
 
 
@@ -281,12 +275,12 @@ class WebhookIn(BaseModel):
 
 
 @app.post("/v1/webhooks", status_code=201)
-def create_webhook(db: DB, user: User, body: WebhookIn) -> dict:
+def create_webhook(db: DB, user: User, body: WebhookIn) -> NewWebhook:
     return Webhooks(db).create(user.user_id, str(body.url), sorted(set(body.events)))
 
 
 @app.get("/v1/webhooks")
-def list_webhooks(db: DB, user: User) -> list[dict]:
+def list_webhooks(db: DB, user: User) -> list[WebhookOut]:
     return Webhooks(db).for_user(user.user_id)
 
 
@@ -297,8 +291,6 @@ def delete_webhook(db: DB, user: User, webhook_id: UUID) -> None:
 
 app.mount(
     "/",
-    StaticFiles(
-        directory=os.environ.get("WEB_DIR", "web/dist"), html=True, check_dir=False
-    ),
+    StaticFiles(directory=os.environ.get("WEB_DIR", "web/dist"), html=True, check_dir=False),
     name="web",
 )

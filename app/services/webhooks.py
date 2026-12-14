@@ -6,12 +6,15 @@ import logging
 import secrets
 import socket
 import time
+from datetime import timedelta
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+from sqlalchemy import func, select
 
 from app import config
+from app.models import Webhook, WebhookDelivery
 from app.services.base import Repository
 from app.services.errors import NotFound, Rejected
 
@@ -31,10 +34,7 @@ class WebhookSender:
         if config.WEBHOOK_ALLOW_PRIVATE:
             return None
         try:
-            addresses = {
-                info[4][0]
-                for info in socket.getaddrinfo(parts.hostname, parts.port or 443)
-            }
+            addresses = {info[4][0] for info in socket.getaddrinfo(parts.hostname, parts.port or 443)}
         except socket.gaierror as e:
             raise Rejected(f"cannot resolve {parts.hostname}") from e
         if any(not ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses):
@@ -43,9 +43,7 @@ class WebhookSender:
 
     @staticmethod
     def sign(secret: str, timestamp: int, body: bytes) -> str:
-        digest = hmac.new(
-            secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
-        ).hexdigest()
+        digest = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
         return f"t={timestamp},v1={digest}"
 
     @staticmethod
@@ -59,9 +57,7 @@ class WebhookSender:
             {"sni_hostname": parts.hostname},
         )
 
-    def send(
-        self, client: httpx.Client, url: str, secret: str, payload: dict
-    ) -> str | None:
+    def send(self, client: httpx.Client, url: str, secret: str, payload: dict) -> str | None:
         try:
             ip = self.check_url(url)
             body = json.dumps(payload).encode()
@@ -72,41 +68,36 @@ class WebhookSender:
             host, extensions = {}, {}
             if ip:
                 url, host, extensions = self.pinned(url, ip)
-            response = client.post(
-                url, content=body, headers=headers | host, extensions=extensions
-            )
+            response = client.post(url, content=body, headers=headers | host, extensions=extensions)
         except Exception as e:
             return str(e) or type(e).__name__
         return None if response.is_success else f"HTTP {response.status_code}"
 
 
 class Webhooks(Repository):
-    def create(self, user_id: int, url: str, events: list[str]) -> dict:
+    def create(self, user_id: int, url: str, events: list[str]) -> Webhook:
         WebhookSender.check_url(url)
-        with self.db.transaction():
-            if (
-                self.count("SELECT 1 FROM webhooks WHERE user_id = %s", user_id)
-                >= config.MAX_WEBHOOKS
-            ):
-                raise Rejected(
-                    f"at most {config.MAX_WEBHOOKS} webhooks per user; delete one first"
-                )
-            return self.one(
-                "INSERT INTO webhooks (user_id, url, secret, events) VALUES (%s, %s, %s, %s) RETURNING id, url, events, secret",
-                user_id, url, f"whsec_{secrets.token_urlsafe(32)}", events,
-            )  # fmt: skip
-
-    def for_user(self, user_id: int) -> list[dict]:
-        return self.all(
-            "SELECT id, url, events, created_at FROM webhooks WHERE user_id = %s ORDER BY created_at",
-            user_id,
+        registered = self.db.scalar(select(func.count()).where(Webhook.user_id == user_id))
+        if registered >= config.MAX_WEBHOOKS:
+            raise Rejected(f"at most {config.MAX_WEBHOOKS} webhooks per user; delete one first")
+        webhook = Webhook(
+            user_id=user_id,
+            url=url,
+            secret=f"whsec_{secrets.token_urlsafe(32)}",
+            events=events,
         )
+        self.db.add(webhook)
+        self.db.flush()
+        return webhook
+
+    def for_user(self, user_id: int) -> list[Webhook]:
+        return self.db.scalars(select(Webhook).where(Webhook.user_id == user_id).order_by(Webhook.created_at)).all()
 
     def delete(self, user_id: int, webhook_id: UUID) -> None:
-        if not self.changed(
-            "DELETE FROM webhooks WHERE id = %s AND user_id = %s", webhook_id, user_id
-        ):
+        webhook = self.db.get(Webhook, webhook_id)
+        if webhook is None or webhook.user_id != user_id:
             raise NotFound("webhook not found")
+        self.db.delete(webhook)
 
 
 class WebhookOutbox(Repository):
@@ -114,11 +105,12 @@ class WebhookOutbox(Repository):
     sender = WebhookSender()
 
     def enqueue(self, user_id: int, event: str, payload: dict) -> int:
-        return self.execute(
-            """INSERT INTO webhook_deliveries (webhook_id, payload)
-               SELECT id, %s FROM webhooks WHERE user_id = %s AND %s = ANY (events)""",
-            json.dumps({"event": event, **payload}), user_id, event,
-        ).rowcount  # fmt: skip
+        subscribed_webhooks = self.db.scalars(
+            select(Webhook.id).where(Webhook.user_id == user_id, Webhook.events.any_() == event)
+        ).all()
+        for webhook_id in subscribed_webhooks:
+            self.db.add(WebhookDelivery(webhook_id=webhook_id, payload={"event": event, **payload}))
+        return len(subscribed_webhooks)
 
     def deliver_due(self) -> None:
         with httpx.Client(timeout=self.sender.TIMEOUT_S) as client:
@@ -126,24 +118,26 @@ class WebhookOutbox(Repository):
                 pass
 
     def deliver_next(self, client: httpx.Client) -> bool:
-        with self.db.transaction():
-            row = self.one(
-                """SELECT d.id, d.payload, d.attempts, w.url, w.secret
-                   FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
-                   WHERE d.status = 'pending' AND d.next_attempt_at <= now()
-                   ORDER BY d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED"""
+        next_due_delivery = (
+            select(WebhookDelivery)
+            .where(
+                WebhookDelivery.status == "pending",
+                WebhookDelivery.next_attempt_at <= func.now(),
             )
-            if row is None:
-                return False
-            error = self.sender.send(client, row["url"], row["secret"], row["payload"])
-            attempts = row["attempts"] + 1
-            status, delay = self.outcome(error, attempts)
-            self.execute(
-                """UPDATE webhook_deliveries SET status = %s, attempts = %s, last_error = %s,
-                   next_attempt_at = now() + make_interval(secs => %s) WHERE id = %s""",
-                status, attempts, error, delay, row["id"],
-            )  # fmt: skip
-            log.info("webhook %s", status, extra={"delivery_id": row["id"]})
+            .order_by(WebhookDelivery.id)
+            .limit(1)
+            .with_for_update(skip_locked=True, of=WebhookDelivery)
+        )
+        delivery = self.db.scalar(next_due_delivery)
+        if delivery is None:
+            return False
+        error = self.sender.send(client, delivery.webhook.url, delivery.webhook.secret, delivery.payload)
+        delivery.attempts += 1
+        delivery.status, retry_delay_s = self.outcome(error, delivery.attempts)
+        delivery.last_error = error
+        delivery.next_attempt_at = func.now() + timedelta(seconds=retry_delay_s)
+        self.db.commit()
+        log.info("webhook %s", delivery.status, extra={"delivery_id": delivery.id})
         return True
 
     def outcome(self, error: str | None, attempts: int) -> tuple[str, int]:

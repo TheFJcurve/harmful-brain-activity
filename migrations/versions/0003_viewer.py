@@ -7,7 +7,7 @@ down_revision = "0002"
 def upgrade() -> None:
     op.execute(
         """
-        ALTER TABLE users ADD COLUMN password_hash text;  -- argon2id; NULL means API keys only
+        ALTER TABLE users ADD COLUMN password_hash text;
         CREATE TABLE sessions (
             token_sha256 bytea PRIMARY KEY,
             user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,

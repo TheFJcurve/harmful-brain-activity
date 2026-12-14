@@ -8,7 +8,7 @@ fastapi
 uvicorn[standard]
 python-multipart
 celery[redis]
-psycopg[binary,pool]
+psycopg[binary]
 sqlalchemy
 alembic
 boto3

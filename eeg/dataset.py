@@ -53,16 +53,12 @@ def make_splits(
         cuts = np.round(np.cumsum(fractions)[:-1] * len(patients)).astype(int)
         for split, group in zip(SPLITS, np.split(patients, cuts)):
             rows += [(p, split) for p in group]
-    return pd.DataFrame(rows, columns=["patient_id", "split"]).sort_values(
-        "patient_id", ignore_index=True
-    )
+    return pd.DataFrame(rows, columns=["patient_id", "split"]).sort_values("patient_id", ignore_index=True)
 
 
 def _featurize(job: tuple[int, np.ndarray]) -> np.ndarray:
     eeg_id, offsets = job
-    return recording_features(
-        pd.read_parquet(TRAIN_EEGS / f"{eeg_id}.parquet"), offsets
-    )
+    return recording_features(pd.read_parquet(TRAIN_EEGS / f"{eeg_id}.parquet"), offsets)
 
 
 def build_features(train: pd.DataFrame) -> pd.DataFrame:
@@ -72,9 +68,7 @@ def build_features(train: pd.DataFrame) -> pd.DataFrame:
     start = time.monotonic()
     with ProcessPoolExecutor() as pool:
         jobs = ((eeg_id, offsets[pos]) for eeg_id, pos in positions.items())
-        for n, (pos, rows) in enumerate(
-            zip(positions.values(), pool.map(_featurize, jobs, chunksize=16)), 1
-        ):
+        for n, (pos, rows) in enumerate(zip(positions.values(), pool.map(_featurize, jobs, chunksize=16)), 1):
             features[pos] = rows
             if n % 1000 == 0 or n == len(positions):
                 print(
@@ -86,9 +80,7 @@ def build_features(train: pd.DataFrame) -> pd.DataFrame:
 
 
 def load(split: str) -> tuple[pd.DataFrame, np.ndarray]:
-    table = pd.read_parquet(FEATURES_PARQUET).merge(
-        pd.read_csv(SPLITS_CSV), on="patient_id", validate="many_to_one"
-    )
+    table = pd.read_parquet(FEATURES_PARQUET).merge(pd.read_csv(SPLITS_CSV), on="patient_id", validate="many_to_one")
     table = table[table["split"] == split]
     return table[FEATURE_NAMES], table[VOTE_COLS].to_numpy(np.float64)
 

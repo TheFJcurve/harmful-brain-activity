@@ -1,6 +1,3 @@
-"""End to end against the running stack, started with compose.dev.yml and a promoted model:
-EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py"""
-
 import io
 import json
 import os
@@ -17,7 +14,7 @@ import pytest
 from test_features import recording
 from test_ingest import EDF_LABELS, edf, sine
 
-from app.services import webhooks
+from app.services.webhooks import WebhookSender
 
 API = os.environ.get("EEG_API_URL")
 pytestmark = pytest.mark.skipif(
@@ -66,7 +63,7 @@ def wait_for_hook(received, secret: str, recording_id: str) -> dict:
         payload = json.loads(body)
         if payload["recording_id"] == recording_id:
             timestamp = int(signature.split(",")[0].removeprefix("t="))
-            assert signature == webhooks.sign(secret, timestamp, body)
+            assert signature == WebhookSender.sign(secret, timestamp, body)
             return payload
 
 
@@ -114,21 +111,22 @@ def test_viewer_login_reads_only():
     assert "default-src 'self'" in page.headers["Content-Security-Policy"]
 
     with httpx.Client(base_url=API) as browser:
-        assert browser.post("/v1/session", json={"email": email, "password": "wrong password!"}).status_code == 401
-        login = browser.post("/v1/session", json={"email": email.upper(), "password": password})
+        assert browser.post("/v1/session", headers={"Origin": API}, json={"email": email, "password": "wrong password!"}).status_code == 401
+        login = browser.post("/v1/session", headers={"Origin": API}, json={"email": email.upper(), "password": password})
         assert login.status_code == 204, login.text
-        assert "HttpOnly" in login.headers["set-cookie"] and "SameSite=strict" in login.headers["set-cookie"]
+        cookie = login.headers["set-cookie"]
+        assert cookie.startswith("__Host-eeg_session=") and "HttpOnly" in cookie and "SameSite=strict" in cookie
+        assert browser.post("/v1/session", json={"email": email, "password": password}).status_code == 403
 
         assert recording_id in [r["id"] for r in browser.get("/v1/recordings").json()]
         signal = browser.get(f"/v1/recordings/{recording_id}/signal", params={"start_s": 50, "end_s": 70, "points": 100}).json()
         assert signal["start_s"] == 50 and len(signal["channels"]) == 19 and len(signal["data"][0]) == 100
         assert max(signal["data"][0]) == pytest.approx(40, abs=1)
 
-        # without the viewer's Origin, the cookie can't upload or delete
-        assert browser.delete(f"/v1/recordings/{recording_id}").status_code == 401
-        assert browser.post("/v1/recordings", files={"file": ("r", buffer.getvalue())}).status_code == 401
+        assert browser.delete(f"/v1/recordings/{recording_id}").status_code == 403
+        assert browser.post("/v1/recordings", files={"file": ("r", buffer.getvalue())}).status_code == 403
 
-        assert browser.delete("/v1/session").status_code == 204
+        assert browser.delete("/v1/session", headers={"Origin": API}).status_code == 204
         assert browser.get("/v1/recordings").status_code == 401
 
     other = httpx.get(f"{API}/v1/recordings/{recording_id}/signal", headers={"X-API-Key": new_key()})
@@ -142,11 +140,11 @@ def test_account_writes_need_the_viewer_origin():
     ours, sibling = {"Origin": API}, {"Origin": "https://grafana.tail.sargun.ca"}
 
     with httpx.Client(base_url=API) as browser:
-        assert browser.post("/v1/session", json={"email": email, "password": password}).status_code == 204
+        assert browser.post("/v1/session", headers={"Origin": API}, json={"email": email, "password": password}).status_code == 204
         assert browser.get("/v1/me").json()["email"] == email
 
-        assert browser.post("/v1/keys", json={"name": "x"}).status_code == 401  # no Origin
-        assert browser.post("/v1/keys", json={"name": "x"}, headers=sibling).status_code == 401
+        assert browser.post("/v1/keys", json={"name": "x"}).status_code == 403
+        assert browser.post("/v1/keys", json={"name": "x"}, headers=sibling).status_code == 403
         created = browser.post("/v1/keys", json={"name": "lab", "days": 30}, headers=ours)
         assert created.status_code == 201, created.text
         key = created.json()["key"]
@@ -154,7 +152,6 @@ def test_account_writes_need_the_viewer_origin():
         listed = {k["prefix"]: k for k in browser.get("/v1/keys").json()}
         assert listed[key.split("_")[1]]["name"] == "lab" and listed[key.split("_")[1]]["last_used_at"]
 
-        # an API key can't manage the account
         assert httpx.post(f"{API}/v1/keys", headers={"X-API-Key": key}, json={}).status_code == 403
         assert browser.delete(f"/v1/keys/{key.split('_')[1]}", headers=ours).status_code == 204
         assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": key}).status_code == 401
@@ -163,7 +160,7 @@ def test_account_writes_need_the_viewer_origin():
         assert browser.put("/v1/me/password", json=wrong, headers=ours).status_code == 403
         change = {"current_password": password, "new_password": "another long password"}
         assert browser.put("/v1/me/password", json=change, headers=ours).status_code == 204
-        assert browser.get("/v1/me").status_code == 200  # this session survives
+        assert browser.get("/v1/me").status_code == 200
 
         assert browser.post("/v1/me/delete", json={"password": "another long password"}, headers=ours).status_code == 204
         assert browser.get("/v1/me").status_code == 401
@@ -183,7 +180,8 @@ def test_webhooks_are_capped_per_user():
 
 def test_requests_are_rate_limited_per_key():
     headers = {"X-API-Key": new_key()}
-    time.sleep(60 - time.time() % 60 + 0.5)  # start of a fresh window, so all 61 land in it
+    wait_for_next_minute = 60 - time.time() % 60 + 0.5
+    time.sleep(wait_for_next_minute)
     with httpx.Client() as client:
         responses = [client.get(f"{API}/v1/webhooks", headers=headers) for _ in range(61)]
     assert [r.status_code for r in responses] == [200] * 60 + [429]

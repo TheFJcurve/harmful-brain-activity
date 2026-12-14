@@ -94,7 +94,7 @@ services:
   api:
     container_name: eeg-api
     <<: *app
-    command: uvicorn app.api:app --host 0.0.0.0 --port 8000 --no-access-log
+    command: uvicorn app.api:app --host 0.0.0.0 --port 8000 --no-access-log --proxy-headers --forwarded-allow-ips '*'
     environment: { <<: [*env, *secrets] }
     networks: [default, proxy, monitoring]
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Account } from "./Account";
-import { api, Recording, Unauthorized } from "./api";
-import { formatDate, Status, Viewer } from "./Viewer";
+import { api, isProcessing, Recording, Unauthorized } from "./api";
+import { formatDate, formatTime, Status, Viewer } from "./Viewer";
 
 export function App() {
   const [recordings, setRecordings] = useState<Recording[] | "login" | null>(null);
@@ -9,12 +9,13 @@ export function App() {
   const [error, setError] = useState("");
 
   const load = () =>
-    api<Recording[]>("/v1/recordings")
+    api
+      .get<Recording[]>("/v1/recordings")
       .then((r) => {
         setRecordings(r);
         setError("");
       })
-      .catch((e) => (e instanceof Unauthorized ? setRecordings("login") : setError(e.message)));
+      .catch((e) => e instanceof Unauthorized || setError(e.message));
 
   useEffect(() => {
     load();
@@ -24,17 +25,22 @@ export function App() {
       scrollTo(0, 0);
     };
     addEventListener("hashchange", onHash);
-    return () => removeEventListener("hashchange", onHash);
+    const stopListening = api.onSignedOut(() => setRecordings("login"));
+    return () => {
+      removeEventListener("hashchange", onHash);
+      stopListening();
+    };
   }, []);
 
-  const processing = Array.isArray(recordings) && recordings.some((r) => r.status === "queued" || r.status === "running");
+  const onList = !/^#\/(recordings\/|account)/.test(hash);
+  const processing = onList && Array.isArray(recordings) && recordings.some(isProcessing);
   useEffect(() => {
     if (!processing) return;
     const timer = setInterval(load, 5000);
     return () => clearInterval(timer);
   }, [processing]);
 
-  const logout = () => api("/v1/session", { method: "DELETE" }).then(() => setRecordings("login"));
+  const logout = () => api.send("DELETE", "/v1/session").then(() => setRecordings("login"));
 
   if (recordings === "login") return <Login onLogin={load} />;
   const id = hash.match(/^#\/recordings\/([\w-]+)$/)?.[1];
@@ -83,8 +89,7 @@ function Mark() {
   );
 }
 
-// A synthetic rhythmic discharge for the login page: background activity, then a 3 Hz spike-wave burst.
-function tracePath(width: number, mid: number, seed: number) {
+function spikeWaveTrace(width: number, mid: number, seed: number) {
   let d = `M0 ${mid}`;
   for (let x = 0; x <= width; x += 2) {
     const burst = x > width * 0.42 && x < width * 0.78;
@@ -102,20 +107,22 @@ function Login({ onLogin }: { onLogin: () => void }) {
   const submit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
-    api("/v1/session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: form.get("email"), password: form.get("password") }),
-    })
+    api
+      .send("POST", "/v1/session", {
+        email: form.get("email"),
+        password: form.get("password"),
+      })
       .then(onLogin)
-      .catch((e) => setError(e instanceof Unauthorized ? "That email and password don't match an account." : e.message));
+      .catch((e) =>
+        setError(e instanceof Unauthorized ? "That email and password don't match an account." : e.message),
+      );
   };
   return (
     <div className="entry">
       <div className="entry-art" aria-hidden="true">
         <svg viewBox="0 0 640 360" preserveAspectRatio="none">
           {[0, 1, 2, 3, 4, 5].map((i) => (
-            <path key={i} d={tracePath(640, 50 + i * 52, i * 1.7)} />
+            <path key={i} d={spikeWaveTrace(640, 50 + i * 52, i * 1.7)} />
           ))}
         </svg>
       </div>
@@ -152,12 +159,13 @@ function List({ recordings, onUpload }: { recordings: Recording[]; onUpload: () 
 
   const upload = (file?: File) => {
     if (!file) return;
-    const body = new FormData();
-    body.append("file", file);
     setStatus({ text: `Uploading ${file.name}…` });
-    api("/v1/recordings", { method: "POST", body })
+    api
+      .upload("/v1/recordings", file)
       .then(() => {
-        setStatus({ text: `${file.name} uploaded. Scoring takes about a minute.` });
+        setStatus({
+          text: `${file.name} uploaded. Scoring takes about a minute.`,
+        });
         onUpload();
       })
       .catch((e) => setStatus({ text: e.message, error: true }))
@@ -165,7 +173,7 @@ function List({ recordings, onUpload }: { recordings: Recording[]; onUpload: () 
   };
 
   return (
-    <section className="recordings">
+    <section>
       <h1>Recordings</h1>
       <label
         className={`drop${over ? " over" : ""}`}
@@ -224,10 +232,4 @@ function List({ recordings, onUpload }: { recordings: Recording[]; onUpload: () 
       <p className="muted small">Recordings are encrypted at rest and deleted automatically after 30 days.</p>
     </section>
   );
-}
-
-export function formatTime(s: number) {
-  const t = Math.round(s);
-  const hms = [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60];
-  return (hms[0] ? hms : hms.slice(1)).map((n, i) => (i ? String(n).padStart(2, "0") : n)).join(":");
 }

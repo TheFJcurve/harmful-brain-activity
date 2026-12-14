@@ -1,4 +1,6 @@
 import io
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
@@ -6,165 +8,255 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy import signal
 
-from eeg.config import EEG_SAMPLE_RATE, EEG_WINDOW
+from app.services.errors import InvalidUpload
+from eeg.config import EEG_SAMPLE_RATE, EEG_SECONDS
 from eeg.features import ELECTRODES
 
-MAX_SECONDS = 4 * 3600
-MIN_SAMPLE_RATE = 100
-MAX_NAN_FRACTION = 0.75
-MAX_MEDIAN_UV = 1e5
-_ALIASES = {
-    "T7": "T3",
-    "T8": "T4",
-    "P7": "T5",
-    "P8": "T6",
-}
-_TO_UV = {"UV": 1.0, "MV": 1e3, "V": 1e6}
+
+class UploadFormat(ABC):
+    MIN_SECONDS = EEG_SECONDS
+    MAX_SECONDS = 4 * 3600
+    MAX_NAN_FRACTION = 0.75
+    MAX_MEDIAN_UV = 1e5
+
+    @abstractmethod
+    def matches(self, data: bytes) -> bool: ...
+
+    @abstractmethod
+    def read(self, data: bytes) -> np.ndarray: ...
+
+    def parse(self, data: bytes) -> np.ndarray:
+        return self.validate(self.read(data))
+
+    def check_length(self, samples: int) -> None:
+        seconds = samples / EEG_SAMPLE_RATE
+        if seconds < self.MIN_SECONDS:
+            raise InvalidUpload(
+                f"the recording is {seconds:.1f} s long; at least {self.MIN_SECONDS:g} s is needed"
+            )
+        if seconds > self.MAX_SECONDS:
+            raise InvalidUpload(
+                f"the recording is {seconds / 3600:.1f} h long; at most {self.MAX_SECONDS // 3600} h is accepted"
+            )
+
+    @staticmethod
+    def require_channels(available) -> None:
+        missing = [e for e in ELECTRODES if e not in available]
+        if missing:
+            raise InvalidUpload(f"missing EEG channels: {', '.join(missing)}")
+
+    def validate(self, x: np.ndarray) -> np.ndarray:
+        if np.isinf(x).any():
+            raise InvalidUpload("the recording contains infinite values")
+        sparse = [
+            e
+            for e, f in zip(ELECTRODES, np.isnan(x).mean(axis=1))
+            if f > self.MAX_NAN_FRACTION
+        ]
+        if sparse:
+            raise InvalidUpload(
+                f"these channels are mostly missing: {', '.join(sparse)}"
+            )
+        if not (np.nanstd(x, axis=1) > 0).any():
+            raise InvalidUpload("every channel is flat")
+        if (np.nanmedian(np.abs(x), axis=1) > self.MAX_MEDIAN_UV).any():
+            raise InvalidUpload(
+                "the amplitudes are implausibly large; values must be in microvolts"
+            )
+        return x
 
 
-class InvalidUpload(Exception):
-    """The file is not an acceptable recording. The message is shown to the uploader."""
+class ParquetFormat(UploadFormat):
+    MAGIC = b"PAR1"
+
+    def matches(self, data: bytes) -> bool:
+        return data[:4] == self.MAGIC and data[-4:] == self.MAGIC
+
+    def read(self, data: bytes) -> np.ndarray:
+        try:
+            file = pq.ParquetFile(io.BytesIO(data))
+            schema = file.schema_arrow
+        except Exception as e:
+            raise InvalidUpload("not a readable Parquet file") from e
+        self.require_channels(schema.names)
+        types = (schema.field(e).type for e in ELECTRODES)
+        if not all(pa.types.is_floating(t) or pa.types.is_integer(t) for t in types):
+            raise InvalidUpload("EEG channels must be numeric")
+        self.check_length(file.metadata.num_rows)
+        try:
+            table = file.read(columns=ELECTRODES)
+        except Exception as e:
+            raise InvalidUpload("the Parquet data is corrupt") from e
+        return np.stack(
+            [
+                table.column(e).to_numpy(zero_copy_only=False).astype(np.float32)
+                for e in ELECTRODES
+            ]
+        )
+
+
+@dataclass
+class EdfHeader:
+    header_bytes: int
+    records: int
+    record_s: float
+    variant: str
+    labels: list[str]
+    units: list[str]
+    physical: np.ndarray
+    digital: np.ndarray
+    per_record: np.ndarray
+
+    FIELD_WIDTHS = (16, 80, 8, 8, 8, 8, 8, 80, 8, 32)
+
+    @classmethod
+    def parse(cls, data: bytes) -> "EdfHeader":
+        def text(start: int, end: int) -> str:
+            return data[start:end].decode("ascii").strip()
+
+        signals, header_bytes, records, record_s = (
+            int(text(252, 256)),
+            int(text(184, 192)),
+            int(text(236, 244)),
+            float(text(244, 252)),
+        )
+        if not (
+            0 < signals <= 512 and header_bytes == 256 * (signals + 1) <= len(data)
+        ):
+            raise ValueError
+        if records <= 0 or not 0 < record_s <= 60:
+            raise ValueError
+        fields, pos = [], 256
+        for width in cls.FIELD_WIDTHS:
+            fields.append(
+                [text(pos + i * width, pos + (i + 1) * width) for i in range(signals)]
+            )
+            pos += signals * width
+        labels, _, units, pmin, pmax, dmin, dmax, _, per_record, _ = fields
+        return cls(
+            header_bytes=header_bytes,
+            records=records,
+            record_s=record_s,
+            variant=text(192, 236),
+            labels=labels,
+            units=units,
+            physical=np.array([pmin, pmax], float),
+            digital=np.array([dmin, dmax], float),
+            per_record=np.array(per_record, int),
+        )
+
+    def data_bytes(self) -> int:
+        return self.records * int(self.per_record.sum()) * 2
+
+    def sample_rate(self, channel: int) -> float:
+        return self.per_record[channel] / self.record_s
+
+
+class EdfFormat(UploadFormat):
+    MAGIC = b"0       "
+    MIN_SAMPLE_RATE = 100
+    ALIASES = {"T7": "T3", "T8": "T4", "P7": "T5", "P8": "T6"}
+    TO_UV = {"UV": 1.0, "MV": 1e3, "V": 1e6}
+
+    def matches(self, data: bytes) -> bool:
+        return data[:8] == self.MAGIC
+
+    def read(self, data: bytes) -> np.ndarray:
+        header = self.header(data)
+        channels = self.channels(header)
+        rate = self.sample_rate(header, channels)
+        to_uv = self.units(header, channels)
+        x = self.samples(data, header, channels, to_uv)
+        return self.resample(x, rate)
+
+    def header(self, data: bytes) -> EdfHeader:
+        try:
+            header = EdfHeader.parse(data)
+        except (UnicodeDecodeError, ValueError) as e:
+            raise InvalidUpload("the EDF header is malformed") from e
+        if header.variant.startswith("EDF+D"):
+            raise InvalidUpload("discontinuous EDF+ recordings are not supported")
+        if (header.per_record <= 0).any() or len(
+            data
+        ) != header.header_bytes + header.data_bytes():
+            raise InvalidUpload("the EDF file size does not match its header")
+        self.check_length(round(header.records * header.record_s * EEG_SAMPLE_RATE))
+        return header
+
+    def electrode(self, label: str) -> str:
+        bare = label.upper().removeprefix("EEG").strip().split("-")[0].strip()
+        return self.ALIASES.get(bare, bare)
+
+    def channels(self, header: EdfHeader) -> list[int]:
+        index = {}
+        for i, label in enumerate(header.labels):
+            index.setdefault(self.electrode(label), i)
+        self.require_channels({e for e in ELECTRODES if e.upper() in index})
+        return [index[e.upper()] for e in ELECTRODES]
+
+    def sample_rate(self, header: EdfHeader, channels: list[int]) -> float:
+        rates = {header.sample_rate(i) for i in channels}
+        if len(rates) != 1:
+            raise InvalidUpload("all EEG channels must share one sample rate")
+        rate = rates.pop()
+        if rate < self.MIN_SAMPLE_RATE:
+            raise InvalidUpload(
+                f"the sample rate is {rate:g} Hz; at least {self.MIN_SAMPLE_RATE} Hz is needed"
+            )
+        return rate
+
+    def units(self, header: EdfHeader, channels: list[int]) -> list[float]:
+        scale = [
+            self.TO_UV.get(header.units[i].upper().replace("µ", "U").replace("μ", "U"))
+            for i in channels
+        ]
+        if None in scale:
+            raise InvalidUpload("EEG channels must be in uV, mV or V")
+        (pmin, pmax), (dmin, dmax) = header.physical, header.digital
+        if any(dmax[i] <= dmin[i] or pmax[i] == pmin[i] for i in channels):
+            raise InvalidUpload("the EDF header has an invalid signal range")
+        return scale
+
+    @staticmethod
+    def samples(
+        data: bytes, header: EdfHeader, channels: list[int], to_uv: list[float]
+    ) -> np.ndarray:
+        records = np.frombuffer(data, "<i2", offset=header.header_bytes).reshape(
+            header.records, -1
+        )
+        offsets = np.concatenate([[0], np.cumsum(header.per_record)])
+        (pmin, pmax), (dmin, dmax) = header.physical, header.digital
+        x = np.empty(
+            (len(ELECTRODES), header.records * header.per_record[channels[0]]),
+            np.float32,
+        )
+        for row, (i, scale) in enumerate(zip(channels, to_uv)):
+            digital = (
+                records[:, offsets[i] : offsets[i + 1]].reshape(-1).astype(np.float32)
+            )
+            x[row] = (
+                (digital - dmin[i]) * (pmax[i] - pmin[i]) / (dmax[i] - dmin[i])
+                + pmin[i]
+            ) * scale
+        return x
+
+    @staticmethod
+    def resample(x: np.ndarray, rate: float) -> np.ndarray:
+        if rate == EEG_SAMPLE_RATE:
+            return x
+        ratio = (Fraction(EEG_SAMPLE_RATE) / Fraction(rate)).limit_denominator(1000)
+        return signal.resample_poly(
+            x, ratio.numerator, ratio.denominator, axis=1
+        ).astype(np.float32)
+
+
+FORMATS: tuple[UploadFormat, ...] = (ParquetFormat(), EdfFormat())
 
 
 def parse_upload(data: bytes) -> np.ndarray:
-    if data[:4] == b"PAR1" and data[-4:] == b"PAR1":
-        x = _parquet(data)
-    elif data[:8] == b"0       ":
-        x = _edf(data)
-    else:
-        raise InvalidUpload(
-            "the file must be a Parquet recording in the Kaggle layout or an EDF recording"
-        )
-    return _validate(x)
-
-
-def _check_length(samples: int, sample_rate: float = EEG_SAMPLE_RATE) -> None:
-    seconds = samples / sample_rate
-    if seconds < EEG_WINDOW / EEG_SAMPLE_RATE:
-        raise InvalidUpload(
-            f"the recording is {seconds:.1f} s long; at least 50 s is needed"
-        )
-    if seconds > MAX_SECONDS:
-        raise InvalidUpload(
-            f"the recording is {seconds / 3600:.1f} h long; at most {MAX_SECONDS // 3600} h is accepted"
-        )
-
-
-def _parquet(data: bytes) -> np.ndarray:
-    try:
-        file = pq.ParquetFile(io.BytesIO(data))
-        schema = file.schema_arrow
-    except Exception as e:
-        raise InvalidUpload("not a readable Parquet file") from e
-    missing = [e for e in ELECTRODES if schema.get_field_index(e) < 0]
-    if missing:
-        raise InvalidUpload(f"missing EEG channels: {', '.join(missing)}")
-    if not all(
-        pa.types.is_floating(t) or pa.types.is_integer(t)
-        for t in (schema.field(e).type for e in ELECTRODES)
-    ):
-        raise InvalidUpload("EEG channels must be numeric")
-    _check_length(file.metadata.num_rows)
-    try:
-        table = file.read(columns=ELECTRODES)
-    except Exception as e:
-        raise InvalidUpload("the Parquet data is corrupt") from e
-    return np.stack(
-        [
-            table.column(e).to_numpy(zero_copy_only=False).astype(np.float32)
-            for e in ELECTRODES
-        ]
+    for upload_format in FORMATS:
+        if upload_format.matches(data):
+            return upload_format.parse(data)
+    raise InvalidUpload(
+        "the file must be a Parquet recording in the Kaggle layout or an EDF recording"
     )
-
-
-def _edf(data: bytes) -> np.ndarray:
-    try:
-        text = lambda raw: raw.decode("ascii").strip()
-        header_bytes, n_records = int(text(data[184:192])), int(text(data[236:244]))
-        record_s, ns = float(text(data[244:252])), int(text(data[252:256]))
-        if not (
-            0 < ns <= 512
-            and header_bytes == 256 * (ns + 1) <= len(data)
-            and n_records > 0
-            and 0 < record_s <= 60
-        ):
-            raise ValueError
-        if text(data[192:236]).startswith("EDF+D"):
-            raise InvalidUpload("discontinuous EDF+ recordings are not supported")
-        fields, pos = [], 256
-        for width in (16, 80, 8, 8, 8, 8, 8, 80, 8, 32):
-            fields.append(
-                [text(data[pos + i * width : pos + (i + 1) * width]) for i in range(ns)]
-            )
-            pos += ns * width
-        labels, _, units, pmin, pmax, dmin, dmax, _, per_record, _ = fields
-        pmin, pmax, dmin, dmax = (np.array(v, float) for v in (pmin, pmax, dmin, dmax))
-        per_record = np.array(per_record, int)
-    except (UnicodeDecodeError, ValueError) as e:
-        raise InvalidUpload("the EDF header is malformed") from e
-    if (per_record <= 0).any() or len(data) != header_bytes + n_records * int(
-        per_record.sum()
-    ) * 2:
-        raise InvalidUpload("the EDF file size does not match its header")
-    _check_length(round(n_records * record_s * EEG_SAMPLE_RATE))
-
-    def name(label: str) -> str:
-        bare = label.upper().removeprefix("EEG").strip().split("-")[0].strip()
-        return _ALIASES.get(bare, bare)
-
-    index = {}
-    for i, label in enumerate(labels):
-        index.setdefault(name(label), i)
-    missing = [e for e in ELECTRODES if e.upper() not in index]
-    if missing:
-        raise InvalidUpload(f"missing EEG channels: {', '.join(missing)}")
-    chosen = [index[e.upper()] for e in ELECTRODES]
-    rates = {per_record[i] / record_s for i in chosen}
-    if len(rates) != 1:
-        raise InvalidUpload("all EEG channels must share one sample rate")
-    sample_rate = rates.pop()
-    if sample_rate < MIN_SAMPLE_RATE:
-        raise InvalidUpload(
-            f"the sample rate is {sample_rate:g} Hz; at least {MIN_SAMPLE_RATE} Hz is needed"
-        )
-    scale = [
-        _TO_UV.get(units[i].upper().replace("µ", "U").replace("μ", "U")) for i in chosen
-    ]
-    if None in scale:
-        raise InvalidUpload("EEG channels must be in uV, mV or V")
-    if any(dmax[i] <= dmin[i] or pmax[i] == pmin[i] for i in chosen):
-        raise InvalidUpload("the EDF header has an invalid signal range")
-
-    records = np.frombuffer(data, "<i2", offset=header_bytes).reshape(n_records, -1)
-    starts = np.concatenate([[0], np.cumsum(per_record)])
-    x = np.empty((len(ELECTRODES), n_records * per_record[chosen[0]]), np.float32)
-    for row, (i, to_uv) in enumerate(zip(chosen, scale)):
-        digital = records[:, starts[i] : starts[i + 1]].reshape(-1).astype(np.float32)
-        x[row] = (
-            (digital - dmin[i]) * (pmax[i] - pmin[i]) / (dmax[i] - dmin[i]) + pmin[i]
-        ) * to_uv
-    if sample_rate != EEG_SAMPLE_RATE:
-        ratio = (Fraction(EEG_SAMPLE_RATE) / Fraction(sample_rate)).limit_denominator(
-            1000
-        )
-        x = signal.resample_poly(x, ratio.numerator, ratio.denominator, axis=1).astype(
-            np.float32
-        )
-    return x
-
-
-def _validate(x: np.ndarray) -> np.ndarray:
-    if np.isinf(x).any():
-        raise InvalidUpload("the recording contains infinite values")
-    missing = [
-        e for e, f in zip(ELECTRODES, np.isnan(x).mean(axis=1)) if f > MAX_NAN_FRACTION
-    ]
-    if missing:
-        raise InvalidUpload(f"these channels are mostly missing: {', '.join(missing)}")
-    if not (np.nanstd(x, axis=1) > 0).any():
-        raise InvalidUpload("every channel is flat")
-    if (np.nanmedian(np.abs(x), axis=1) > MAX_MEDIAN_UV).any():
-        raise InvalidUpload(
-            "the amplitudes are implausibly large; values must be in microvolts"
-        )
-    return x

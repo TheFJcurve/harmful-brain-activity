@@ -4,7 +4,10 @@ from celery import Celery
 
 from app.config import REDIS_URL
 from app.db import connection, setup_logging
-from app.services import processing, recordings, sessions, webhooks
+from app.services.accounts import Accounts
+from app.services.processing import RecordingProcessor
+from app.services.recordings import Recordings
+from app.services.webhooks import WebhookOutbox
 
 setup_logging()
 celery = Celery("eeg", broker=REDIS_URL)
@@ -26,25 +29,26 @@ celery.conf.update(
 @celery.task
 def process_recording(recording_id: str) -> None:
     with connection() as db:
-        processing.process_recording(db, UUID(recording_id))
-    deliver_webhooks.delay()
+        webhooks_queued = RecordingProcessor(db).process(UUID(recording_id))
+    if webhooks_queued:
+        deliver_webhooks.delay()
 
 
 @celery.task
 def deliver_webhooks() -> None:
     with connection() as db:
-        webhooks.deliver_due(db)
+        WebhookOutbox(db).deliver_due()
 
 
 @celery.task
 def requeue_stuck() -> None:
     with connection() as db:
-        for recording_id in processing.requeue_stuck(db):
+        for recording_id in RecordingProcessor(db).requeue_stuck():
             process_recording.delay(str(recording_id))
 
 
 @celery.task
 def purge_expired() -> None:
     with connection() as db:
-        recordings.purge_expired(db)
-        sessions.purge_expired(db)
+        Recordings(db).purge_expired()
+        Accounts(db).purge_expired_sessions()

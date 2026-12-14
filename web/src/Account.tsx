@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
-import { api, ApiKey, Profile as ProfileData, send, Webhook } from "./api";
+import { api, ApiKey, Profile as ProfileData, Webhook } from "./api";
 import { formatDate } from "./Viewer";
 
 const TABS = { profile: "Profile", keys: "API keys", webhooks: "Webhooks" };
 const EVENTS = ["recording.completed", "recording.failed"];
-const date = (s: string | null) => (s ? formatDate(s) : "—");
+const KEY_LABELS = { active: "Active", revoked: "Revoked", expired: "Expired" };
 
 export function Account({ tab, onDeleted }: { tab: string; onDeleted: () => void }) {
   return (
-    <section className="account">
+    <section>
       <h1>Account</h1>
       <nav className="tabs" aria-label="Account sections">
         {Object.entries(TABS).map(([key, label]) => (
@@ -26,7 +26,8 @@ function useLoad<T>(path: string): [T | undefined, () => void, string, (e: Error
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
   const load = () =>
-    api<T>(path)
+    api
+      .get<T>(path)
       .then(setData)
       .catch((e) => setError(e.message));
   useEffect(() => {
@@ -61,7 +62,11 @@ function Profile({ onDeleted }: { onDeleted: () => void }) {
     const form = e.currentTarget;
     const f = new FormData(form);
     if (f.get("new_password") !== f.get("confirm")) return setMessage("The new passwords don't match.");
-    send("PUT", "/v1/me/password", { current_password: f.get("current_password"), new_password: f.get("new_password") })
+    api
+      .send("PUT", "/v1/me/password", {
+        current_password: f.get("current_password"),
+        new_password: f.get("new_password"),
+      })
       .then(() => {
         form.reset();
         setMessage("Password changed. Other sessions were logged out.");
@@ -73,7 +78,10 @@ function Profile({ onDeleted }: { onDeleted: () => void }) {
   const deleteAccount = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!confirm("Delete your account, every recording, key and webhook? This can't be undone.")) return;
-    send("POST", "/v1/me/delete", { password: new FormData(e.currentTarget).get("password") })
+    api
+      .send("POST", "/v1/me/delete", {
+        password: new FormData(e.currentTarget).get("password"),
+      })
       .then(onDeleted)
       .catch(fail);
   };
@@ -86,12 +94,12 @@ function Profile({ onDeleted }: { onDeleted: () => void }) {
         <dt>Email</dt>
         <dd>{profile.email}</dd>
         <dt>Member since</dt>
-        <dd>{date(profile.created_at)}</dd>
+        <dd>{formatDate(profile.created_at)}</dd>
         <dt>Active sessions</dt>
         <dd>
           {profile.sessions}{" "}
           {profile.sessions > 1 && (
-            <button onClick={() => send("DELETE", "/v1/me/sessions").then(load).catch(fail)}>
+            <button onClick={() => api.send("DELETE", "/v1/me/sessions").then(load).catch(fail)}>
               Log out other sessions
             </button>
           )}
@@ -111,7 +119,11 @@ function Profile({ onDeleted }: { onDeleted: () => void }) {
         <label>
           Repeat new password <input name="confirm" type="password" autoComplete="new-password" required />
         </label>
-        {message && <p className="notice" role="status">{message}</p>}
+        {message && (
+          <p className="notice" role="status">
+            {message}
+          </p>
+        )}
         <button className="primary">Change password</button>
       </form>
 
@@ -134,7 +146,11 @@ function Keys() {
   const create = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
-    send<{ key: string }>("POST", "/v1/keys", { name: f.get("name"), days: Number(f.get("days")) })
+    api
+      .send<{ key: string }>("POST", "/v1/keys", {
+        name: f.get("name"),
+        days: Number(f.get("days")),
+      })
       .then((r) => {
         setCreated(r.key);
         load();
@@ -143,7 +159,7 @@ function Keys() {
   };
   const revoke = (prefix: string) =>
     confirm(`Revoke eeg_${prefix}_…? Anything using it stops working.`) &&
-    send("DELETE", `/v1/keys/${prefix}`).then(load).catch(fail);
+    api.send("DELETE", `/v1/keys/${prefix}`).then(load).catch(fail);
   const state = (k: ApiKey) => (k.revoked_at ? "revoked" : new Date(k.expires_at) < new Date() ? "expired" : "active");
 
   return (
@@ -179,21 +195,30 @@ function Keys() {
             </tr>
           </thead>
           <tbody>
-            {keys.map((k) => (
-              <tr key={k.prefix}>
-                <td>{k.name || "—"}</td>
-                <td>
-                  <code>eeg_{k.prefix}_…</code>
-                </td>
-                <td>{date(k.created_at)}</td>
-                <td>{date(k.last_used_at)}</td>
-                <td>{date(k.expires_at)}</td>
-                <td>
-                  <span className={`status ${state(k)}`}>{state(k)[0].toUpperCase() + state(k).slice(1)}</span>
-                </td>
-                <td>{state(k) === "active" && <button className="quiet danger" onClick={() => revoke(k.prefix)}>Revoke</button>}</td>
-              </tr>
-            ))}
+            {keys.map((k) => {
+              const s = state(k);
+              return (
+                <tr key={k.prefix}>
+                  <td>{k.name || "—"}</td>
+                  <td>
+                    <code>eeg_{k.prefix}_…</code>
+                  </td>
+                  <td>{formatDate(k.created_at)}</td>
+                  <td>{formatDate(k.last_used_at)}</td>
+                  <td>{formatDate(k.expires_at)}</td>
+                  <td>
+                    <span className={`status ${s}`}>{KEY_LABELS[s]}</span>
+                  </td>
+                  <td>
+                    {s === "active" && (
+                      <button className="quiet danger" onClick={() => revoke(k.prefix)}>
+                        Revoke
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}
@@ -209,7 +234,11 @@ function Webhooks() {
     e.preventDefault();
     const form = e.currentTarget;
     const f = new FormData(form);
-    send<{ secret: string }>("POST", "/v1/webhooks", { url: f.get("url"), events: f.getAll("events") })
+    api
+      .send<{ secret: string }>("POST", "/v1/webhooks", {
+        url: f.get("url"),
+        events: f.getAll("events"),
+      })
       .then((r) => {
         setSecret(r.secret);
         form.reset();
@@ -217,13 +246,14 @@ function Webhooks() {
       })
       .catch(fail);
   };
-  const remove = (id: string) => confirm("Delete this webhook?") && send("DELETE", `/v1/webhooks/${id}`).then(load).catch(fail);
+  const remove = (id: string) =>
+    confirm("Delete this webhook?") && api.send("DELETE", `/v1/webhooks/${id}`).then(load).catch(fail);
 
   return (
     <>
       <p className="muted lede">
-        Get a POST with JSON at your URL when a recording is ready or fails. Verify the <code>X-EEG-Signature</code> header with the
-        signing secret: <code>t=&lt;unix time&gt;,v1=HMAC-SHA256(secret, "&lt;t&gt;." + body)</code>.
+        Get a POST with JSON at your URL when a recording is ready or fails. Verify the <code>X-EEG-Signature</code>{" "}
+        header with the signing secret: <code>t=&lt;unix time&gt;,v1=HMAC-SHA256(secret, "&lt;t&gt;." + body)</code>.
       </p>
       {error && <p className="notice error">{error}</p>}
       {secret && <Secret label="Signing secret for the new webhook." value={secret} />}
@@ -253,9 +283,11 @@ function Webhooks() {
                   <code>{h.url}</code>
                 </td>
                 <td>{h.events.join(", ")}</td>
-                <td>{date(h.created_at)}</td>
+                <td>{formatDate(h.created_at)}</td>
                 <td>
-                  <button className="quiet danger" onClick={() => remove(h.id)}>Delete</button>
+                  <button className="quiet danger" onClick={() => remove(h.id)}>
+                    Delete
+                  </button>
                 </td>
               </tr>
             ))}

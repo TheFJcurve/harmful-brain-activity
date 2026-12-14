@@ -10,7 +10,6 @@ export default defineConfig({
       "/v1": {
         target,
         changeOrigin: true,
-        // the API only accepts cookie writes from its own origin
         configure: (proxy) => proxy.on("proxyReq", (req) => req.getHeader("origin") && req.setHeader("origin", target)),
       },
     },

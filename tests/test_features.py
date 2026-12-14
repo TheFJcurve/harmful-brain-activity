@@ -11,7 +11,6 @@ from eeg.features import (
     recording_features,
 )
 
-# Right-hemisphere electrode -> its left mirror, from the montage itself.
 LEFT_OF = dict(zip(CHAINS["RL"] + CHAINS["RP"], CHAINS["LL"] + CHAINS["LP"]))
 
 
@@ -37,7 +36,6 @@ def test_shape_matches_names():
 
 
 def test_10hz_sine_lands_in_alpha():
-    # Different amplitude per electrode, so every bipolar derivation still carries the 10 Hz sine.
     f = features(
         recording(50, lambda i, e, t: (1 + i) * 20 * np.sin(2 * np.pi * 10 * t))
     )
@@ -72,7 +70,6 @@ def test_window_past_end_raises():
 
 
 def test_flat_recording_gives_finite_features():
-    # Identical electrodes make every bipolar derivation exactly zero.
     assert np.isfinite(
         recording_features(recording(50, lambda i, e, t: np.sin(t)), (0,))
     ).all()

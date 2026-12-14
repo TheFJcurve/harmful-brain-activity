@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import uPlot from "uplot";
-import { api, Predictions, Recording, send, Signal, Window } from "./api";
+import { api, isProcessing, Predictions, Recording, Signal, Window } from "./api";
 import { Chart } from "./Chart";
-import { formatTime } from "./App";
 
 const SPANS = [10, 20, 30, 60, 120];
 const GAINS = [25, 50, 100, 150, 250, 500, 1000];
@@ -10,15 +9,31 @@ const INK = "#1c2a39";
 const GRID = "#d3e0db";
 const MUTED = "#5a6a77";
 const LANE_PX = 24;
-// Double-banana chains: left parasagittal, left temporal, midline, right parasagittal, right temporal.
-const CHAIN_STARTS = new Set([4, 8, 11, 15]);
+const FIRST_ELECTRODE_OF_EACH_CHAIN = new Set([4, 8, 11, 15]);
+const WINDOW_CENTRE_S = 25;
 
 export const CLASSES: Record<string, { label: string; name: string; color: string }> = {
   seizure: { label: "Seizure", name: "Seizure", color: "#c8261e" },
-  lpd: { label: "LPD", name: "Lateralized periodic discharges", color: "#e07b00" },
-  gpd: { label: "GPD", name: "Generalized periodic discharges", color: "#8e44ad" },
-  lrda: { label: "LRDA", name: "Lateralized rhythmic delta activity", color: "#1f6fb4" },
-  grda: { label: "GRDA", name: "Generalized rhythmic delta activity", color: "#10958f" },
+  lpd: {
+    label: "LPD",
+    name: "Lateralized periodic discharges",
+    color: "#e07b00",
+  },
+  gpd: {
+    label: "GPD",
+    name: "Generalized periodic discharges",
+    color: "#8e44ad",
+  },
+  lrda: {
+    label: "LRDA",
+    name: "Lateralized rhythmic delta activity",
+    color: "#1f6fb4",
+  },
+  grda: {
+    label: "GRDA",
+    name: "Generalized rhythmic delta activity",
+    color: "#10958f",
+  },
   other: { label: "Other", name: "None of the above", color: "#a3adb4" },
 };
 
@@ -32,14 +47,16 @@ export function Viewer({ id }: { id: string }) {
   const [error, setError] = useState("");
   const duration = recording?.duration_s ?? 0;
   const go = (s: number) => setStart(Math.max(0, Math.min(Math.round(s), Math.floor(duration - span))));
-  const processing = !recording || recording.status === "queued" || recording.status === "running";
+  const processing = !recording || isProcessing(recording);
 
   useEffect(() => {
     const load = () =>
-      api<Recording>(`/v1/recordings/${id}`)
+      api
+        .get<Recording>(`/v1/recordings/${id}`)
         .then((r) => {
           setRecording(r);
-          if (r.status === "completed") return api<Predictions>(`/v1/recordings/${id}/predictions`).then(setPredictions);
+          if (r.status === "completed")
+            return api.get<Predictions>(`/v1/recordings/${id}/predictions`).then(setPredictions);
         })
         .catch((e) => setError(e.message));
     load();
@@ -51,10 +68,11 @@ export function Viewer({ id }: { id: string }) {
   useEffect(() => {
     if (!recording) return;
     const points = Math.min(5000, Math.round(innerWidth * 2));
-    api<Signal>(`/v1/recordings/${id}/signal?start_s=${start}&end_s=${start + span}&points=${points}`)
+    api
+      .get<Signal>(`/v1/recordings/${id}/signal?start_s=${start}&end_s=${start + span}&points=${points}`)
       .then(setSignal)
       .catch((e) => setError(e.message));
-  }, [id, recording?.id, start, span]);
+  }, [id, !!recording, start, span]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -64,9 +82,9 @@ export function Viewer({ id }: { id: string }) {
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  });
+  }, [start, span, duration]);
 
-  const gain = scale === "auto" ? (signal ? autoGain(signal) : 150) : scale;
+  const gain = useMemo(() => (scale !== "auto" ? scale : signal ? autoGain(signal) : 150), [scale, signal]);
   const traces = useMemo(() => signal && traceChart(signal, gain, span), [signal, gain]);
   const ribbon = useMemo(
     () => predictions?.windows.length && ribbonChart(predictions.windows, start, span, go),
@@ -76,7 +94,8 @@ export function Viewer({ id }: { id: string }) {
 
   const remove = () => {
     if (!confirm("Delete this recording and its predictions? This can't be undone.")) return;
-    send("DELETE", `/v1/recordings/${id}`)
+    api
+      .send("DELETE", `/v1/recordings/${id}`)
       .then(() => (location.hash = "#/"))
       .catch((e) => setError(e.message));
   };
@@ -84,7 +103,7 @@ export function Viewer({ id }: { id: string }) {
   if (error) return <p className="notice error">{error}</p>;
   if (!recording) return <p className="muted">Loading recording…</p>;
   return (
-    <article className="review">
+    <article>
       <header className="review-head">
         <div>
           <h1>Recording from {formatDate(recording.created_at)}</h1>
@@ -129,8 +148,8 @@ export function Viewer({ id }: { id: string }) {
             ))}
           </ul>
           <p className="muted small">
-            Each step is one 50 s window. Percentages are for the window centred on the page below. Click the ribbon
-            to jump there.
+            Each step is one 50 s window. Percentages are for the window centred on the page below. Click the ribbon to
+            jump there.
           </p>
         </section>
       )}
@@ -171,12 +190,28 @@ export function Viewer({ id }: { id: string }) {
 }
 
 export function Status({ status }: { status: Recording["status"] }) {
-  const label = { queued: "Waiting", running: "Scoring", completed: "Ready", failed: "Failed" }[status];
+  const label = {
+    queued: "Waiting",
+    running: "Scoring",
+    completed: "Ready",
+    failed: "Failed",
+  }[status];
   return <span className={`status ${status}`}>{label}</span>;
 }
 
-export function formatDate(s: string) {
-  return new Date(s).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+export function formatDate(s: string | null) {
+  return s
+    ? new Date(s).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      })
+    : "—";
+}
+
+export function formatTime(s: number) {
+  const t = Math.round(s);
+  const hms = [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60];
+  return (hms[0] ? hms : hms.slice(1)).map((n, i) => (i ? String(n).padStart(2, "0") : n)).join(":");
 }
 
 function Summary({ windows }: { windows: Window[] }) {
@@ -192,13 +227,15 @@ function Summary({ windows }: { windows: Window[] }) {
 }
 
 function nearestWindow(windows: Window[], t: number) {
-  return windows.reduce((a, b) => (Math.abs(b.window_start_s + 25 - t) < Math.abs(a.window_start_s + 25 - t) ? b : a));
+  return windows.reduce((a, b) =>
+    Math.abs(b.window_start_s + WINDOW_CENTRE_S - t) < Math.abs(a.window_start_s + WINDOW_CENTRE_S - t) ? b : a,
+  );
 }
 
 function traceChart(signal: Signal, gain: number, span: number) {
   let lane = 0;
   const offsets = signal.channels.map((_, c) => {
-    if (CHAIN_STARTS.has(c)) lane += 0.6;
+    if (FIRST_ELECTRODE_OF_EACH_CHAIN.has(c)) lane += 0.6;
     return -(lane++ * gain);
   });
   const x = signal.data[0].map((_, i) => signal.start_s + i * signal.step_s);
@@ -211,7 +248,10 @@ function traceChart(signal: Signal, gain: number, span: number) {
     height: LANE_PX * (lane + 0.6) + 30,
     legend: { show: false },
     cursor: { y: false, points: { show: false } },
-    scales: { x: { time: false }, y: { range: [-(lane - 0.3) * gain, 0.7 * gain] } },
+    scales: {
+      x: { time: false },
+      y: { range: [-(lane - 0.3) * gain, 0.7 * gain] },
+    },
     axes: [
       {
         stroke: MUTED,
@@ -230,7 +270,15 @@ function traceChart(signal: Signal, gain: number, span: number) {
         gap: 6,
       },
     ],
-    series: [{}, ...signal.channels.map((label) => ({ label, stroke: INK, width: 1, points: { show: false } }))],
+    series: [
+      {},
+      ...signal.channels.map((label) => ({
+        label,
+        stroke: INK,
+        width: 1,
+        points: { show: false },
+      })),
+    ],
     hooks: { draw: [(u: uPlot) => calibrationBar(u, gain)] },
   };
   return { options, data: [x, ...ys] as uPlot.AlignedData };
@@ -258,40 +306,47 @@ function calibrationBar(u: uPlot, gain: number) {
   ctx.restore();
 }
 
-// The smallest preset at least as large as a typical channel's 5th-95th percentile spread on this page.
 function autoGain(signal: Signal) {
   const spreads = signal.data.map((row) => {
-    const v = row.filter((x): x is number => x !== null).sort((a, b) => a - b);
+    const v = sortedValues(row);
     return v.length ? v[Math.floor(v.length * 0.95)] - v[Math.floor(v.length * 0.05)] : 0;
   });
   const typical = spreads.sort((a, b) => a - b)[spreads.length >> 1];
   return GAINS.find((g) => g >= typical * 0.8) ?? GAINS[GAINS.length - 1];
 }
 
+function sortedValues(row: (number | null)[]) {
+  return row.filter((v): v is number => v !== null).sort((a, b) => a - b);
+}
+
 function median(row: (number | null)[]) {
-  const values = row.filter((v): v is number => v !== null).sort((a, b) => a - b);
+  const values = sortedValues(row);
   return values.length ? values[values.length >> 1] : 0;
 }
 
-// Stacked up from the baseline with seizure first, so its band's height is its probability.
-// uPlot fills each series down to 0, so the tallest cumulative series is drawn first and the rest over it.
 function ribbonChart(windows: Window[], start: number, span: number, go: (s: number) => void) {
   const keys = Object.keys(CLASSES);
   const sums: number[][] = [];
   keys.forEach((k, i) => sums.push(windows.map((w, j) => w[k] + (i ? sums[i - 1][j] : 0))));
-  const order = keys.map((_, i) => keys.length - 1 - i);
+  const tallestFirst = keys.map((_, i) => keys.length - 1 - i);
   const options: Omit<uPlot.Options, "width"> = {
     height: 120,
     legend: { show: false },
     cursor: { y: false, points: { show: false } },
     scales: { x: { time: false }, y: { range: [0, 1] } },
     axes: [
-      { stroke: MUTED, grid: { show: false }, ticks: { show: false }, size: 28, values: (_, t) => t.map(formatTime) },
+      {
+        stroke: MUTED,
+        grid: { show: false },
+        ticks: { show: false },
+        size: 28,
+        values: (_, t) => t.map(formatTime),
+      },
       { show: false },
     ],
     series: [
       {},
-      ...order.map((i) => ({
+      ...tallestFirst.map((i) => ({
         stroke: CLASSES[keys[i]].color,
         fill: CLASSES[keys[i]].color,
         points: { show: false },
@@ -314,10 +369,16 @@ function ribbonChart(windows: Window[], start: number, span: number, go: (s: num
       ],
       ready: [
         (u: uPlot) =>
-          u.over.addEventListener("click", () => u.cursor.left != null && go(u.posToVal(u.cursor.left, "x") - span / 2)),
+          u.over.addEventListener(
+            "click",
+            () => u.cursor.left != null && go(u.posToVal(u.cursor.left, "x") - span / 2),
+          ),
       ],
     },
   };
-  const x = windows.map((w) => w.window_start_s + 25);
-  return { options, data: [x, ...order.map((i) => sums[i])] as uPlot.AlignedData };
+  const x = windows.map((w) => w.window_start_s + WINDOW_CENTRE_S);
+  return {
+    options,
+    data: [x, ...tallestFirst.map((i) => sums[i])] as uPlot.AlignedData,
+  };
 }

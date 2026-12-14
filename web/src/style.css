@@ -61,7 +61,6 @@ a {
   clip-path: inset(50%);
 }
 
-/* Controls */
 button,
 select,
 input {
@@ -127,7 +126,6 @@ input:not([type="checkbox"]) {
   border-color: var(--alarm);
 }
 
-/* Shell */
 .bar {
   display: flex;
   align-items: center;
@@ -177,7 +175,6 @@ main {
   max-width: 1440px;
 }
 
-/* Status: a dot plus a word, so colour is never the only signal */
 .status {
   display: inline-flex;
   align-items: center;
@@ -211,7 +208,6 @@ main {
   }
 }
 
-/* Tables */
 table {
   border-collapse: collapse;
   width: 100%;
@@ -243,7 +239,6 @@ tr.link a {
   font-weight: 700;
 }
 
-/* Login */
 .entry {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(20rem, 1fr);
@@ -307,7 +302,6 @@ tr.link a {
   }
 }
 
-/* Recordings */
 .drop {
   display: flex;
   flex-direction: column;
@@ -334,7 +328,6 @@ tr.link a {
   outline-offset: 2px;
 }
 
-/* Review */
 .review-head {
   display: flex;
   justify-content: space-between;
@@ -442,7 +435,6 @@ tr.link a {
   min-height: 300px;
 }
 
-/* Account */
 .tabs {
   display: flex;
   gap: 1.75rem;
@@ -518,7 +510,6 @@ tr.link a {
   margin-top: 0.4rem;
 }
 .secret code {
-  font-family: var(--mono);
   word-break: break-all;
 }
 code {

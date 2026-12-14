@@ -13,3 +13,4 @@ seaweedfs_data
 .env
 web/node_modules
 web/dist
+.archify

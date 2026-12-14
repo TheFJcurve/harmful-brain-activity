@@ -3,12 +3,12 @@ import io
 import numpy as np
 import pandas as pd
 import pytest
+from test_features import recording
 
 from app import ingest
 from app.ingest import InvalidUpload, parse_upload
 from eeg.config import EEG_SAMPLE_RATE
 from eeg.features import ELECTRODES
-from test_features import recording
 
 RNG = np.random.default_rng(0)
 
@@ -24,7 +24,6 @@ def noise(seconds: int) -> pd.DataFrame:
 
 
 def edf(x: np.ndarray, labels: list[str], rate: int, unit: str = "uV", reserved: str = "EDF+C", span: float = 3200) -> bytes:
-    """A minimal EDF writer: 1-second records, 16-bit samples over +-span (in `unit`)."""
     ns, n_records = len(labels), x.shape[1] // rate
     pmin, pmax, dmin, dmax = -span, span, -32768, 32767
     cell = lambda value, width: str(value).ljust(width)[:width].encode("ascii")
@@ -56,14 +55,14 @@ def sine(rate: int, amplitude: float = 50.0) -> np.ndarray:
 def test_edf_is_read_scaled_and_resampled():
     out = parse_upload(edf(sine(256), EDF_LABELS, 256))
     assert out.shape == (19, 60 * EEG_SAMPLE_RATE)
-    inner = slice(200, -200)  # resampling edges ring
-    np.testing.assert_allclose(out[:, inner], sine(EEG_SAMPLE_RATE)[:, inner], atol=1.0)
+    away_from_resampling_edges = slice(200, -200)
+    np.testing.assert_allclose(out[:, away_from_resampling_edges], sine(EEG_SAMPLE_RATE)[:, away_from_resampling_edges], atol=1.0)
 
 
 def test_edf_in_millivolts_and_10_10_names():
     labels = [{"T3": "T7", "T4": "T8", "T5": "P7", "T6": "P8"}.get(e, e) for e in ELECTRODES]
     out = parse_upload(edf(sine(200, 0.05), labels, 200, unit="mV", span=3.2))
-    np.testing.assert_allclose(out, sine(200), atol=0.2)  # back in microvolts
+    np.testing.assert_allclose(out, sine(200), atol=0.2)
 
 
 @pytest.mark.parametrize(
@@ -92,7 +91,7 @@ def test_invalid_uploads_are_rejected_with_a_reason(data, message):
 
 
 def test_length_is_checked_before_decompressing(monkeypatch):
-    monkeypatch.setattr(ingest, "MAX_SECONDS", 55)
+    monkeypatch.setattr(ingest.UploadFormat, "MAX_SECONDS", 55)
     monkeypatch.setattr(ingest.pq.ParquetFile, "read", lambda *a, **k: pytest.fail("decoded a too-long file"))
     with pytest.raises(InvalidUpload, match="at most"):
         parse_upload(parquet(noise(60)))

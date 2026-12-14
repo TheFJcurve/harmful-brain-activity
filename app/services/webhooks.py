@@ -1,5 +1,3 @@
-"""Webhook registration and signed delivery through the outbox table."""
-
 import hashlib
 import hmac
 import ipaddress
@@ -8,150 +6,143 @@ import logging
 import secrets
 import socket
 import time
+from datetime import timedelta
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-import psycopg
+from sqlalchemy import func, select
 
 from app import config
+from app.models import Webhook, WebhookDelivery
+from app.services.base import Repository
+from app.services.errors import NotFound, Rejected
 
 log = logging.getLogger(__name__)
 
-
 EVENTS = ("recording.completed", "recording.failed")
-RETRY_DELAYS = (
-    60,
-    300,
-    1800,
-    7200,
-    43200,
-)
 
 
-def check_webhook_url(url: str) -> str | None:
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError("webhook URL must be http:// or https:// with a host")
-    if config.WEBHOOK_ALLOW_PRIVATE:
-        return None
-    try:
-        addresses = {
-            info[4][0] for info in socket.getaddrinfo(parts.hostname, parts.port or 443)
-        }
-    except socket.gaierror as e:
-        raise ValueError(f"cannot resolve {parts.hostname}") from e
-    if any(not ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses):
-        raise ValueError("webhook URL must point to a public address")
-    return min(addresses)
+class WebhookSender:
+    TIMEOUT_S = 10
 
+    @staticmethod
+    def check_url(url: str) -> str | None:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise Rejected("webhook URL must be http:// or https:// with a host")
+        if config.WEBHOOK_ALLOW_PRIVATE:
+            return None
+        try:
+            addresses = {info[4][0] for info in socket.getaddrinfo(parts.hostname, parts.port or 443)}
+        except socket.gaierror as e:
+            raise Rejected(f"cannot resolve {parts.hostname}") from e
+        if any(not ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses):
+            raise Rejected("webhook URL must point to a public address")
+        return min(addresses)
 
-def create_webhook(
-    db: psycopg.Connection,
-    user_id: int,
-    url: str,
-    events: list[str],
-) -> dict:
-    check_webhook_url(url)
-    with db.transaction():
-        if (
-            db.execute(
-                "SELECT count(*) AS n FROM webhooks WHERE user_id = %s", (user_id,)
-            ).fetchone()["n"]
-            >= config.MAX_WEBHOOKS
-        ):
-            raise ValueError(
-                f"at most {config.MAX_WEBHOOKS} webhooks per user; delete one first"
-            )
-        return db.execute(
-            "INSERT INTO webhooks (user_id, url, secret, events) VALUES (%s, %s, %s, %s) RETURNING id, url, events, secret",
-            (user_id, url, f"whsec_{secrets.token_urlsafe(32)}", events),
-        ).fetchone()
+    @staticmethod
+    def sign(secret: str, timestamp: int, body: bytes) -> str:
+        digest = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+        return f"t={timestamp},v1={digest}"
 
-
-def list_webhooks(db: psycopg.Connection, user_id: int) -> list[dict]:
-    return db.execute(
-        "SELECT id, url, events, created_at FROM webhooks WHERE user_id = %s ORDER BY created_at",
-        (user_id,),
-    ).fetchall()
-
-
-def delete_webhook(db: psycopg.Connection, user_id: int, webhook_id: UUID) -> bool:
-    with db.transaction():
+    @staticmethod
+    def pinned(url: str, ip: str) -> tuple[str, dict, dict]:
+        parts = urlsplit(url)
+        port = f":{parts.port}" if parts.port else ""
+        host = f"[{ip}]" if ":" in ip else ip
         return (
-            db.execute(
-                "DELETE FROM webhooks WHERE id = %s AND user_id = %s",
-                (webhook_id, user_id),
-            ).rowcount
-            == 1
+            parts._replace(netloc=host + port).geturl(),
+            {"Host": parts.hostname + port},
+            {"sni_hostname": parts.hostname},
         )
 
+    def send(self, client: httpx.Client, url: str, secret: str, payload: dict) -> str | None:
+        try:
+            ip = self.check_url(url)
+            body = json.dumps(payload).encode()
+            headers = {
+                "Content-Type": "application/json",
+                "X-EEG-Signature": self.sign(secret, int(time.time()), body),
+            }
+            host, extensions = {}, {}
+            if ip:
+                url, host, extensions = self.pinned(url, ip)
+            response = client.post(url, content=body, headers=headers | host, extensions=extensions)
+        except Exception as e:
+            return str(e) or type(e).__name__
+        return None if response.is_success else f"HTTP {response.status_code}"
 
-def sign(
-    secret: str,
-    timestamp: int,
-    body: bytes,
-) -> str:
-    digest = hmac.new(
-        secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
-    ).hexdigest()
-    return f"t={timestamp},v1={digest}"
+
+class Webhooks(Repository):
+    def create(self, user_id: int, url: str, events: list[str]) -> Webhook:
+        WebhookSender.check_url(url)
+        registered = self.db.scalar(select(func.count()).where(Webhook.user_id == user_id))
+        if registered >= config.MAX_WEBHOOKS:
+            raise Rejected(f"at most {config.MAX_WEBHOOKS} webhooks per user; delete one first")
+        webhook = Webhook(
+            user_id=user_id,
+            url=url,
+            secret=f"whsec_{secrets.token_urlsafe(32)}",
+            events=events,
+        )
+        self.db.add(webhook)
+        self.db.flush()
+        return webhook
+
+    def for_user(self, user_id: int) -> list[Webhook]:
+        return self.db.scalars(select(Webhook).where(Webhook.user_id == user_id).order_by(Webhook.created_at)).all()
+
+    def delete(self, user_id: int, webhook_id: UUID) -> None:
+        webhook = self.db.get(Webhook, webhook_id)
+        if webhook is None or webhook.user_id != user_id:
+            raise NotFound("webhook not found")
+        self.db.delete(webhook)
 
 
-def _send(
-    url: str,
-    secret: str,
-    payload: dict,
-) -> str | None:
-    try:
-        ip = check_webhook_url(url)
-        body = json.dumps(payload).encode()
-        headers = {
-            "Content-Type": "application/json",
-            "X-EEG-Signature": sign(secret, int(time.time()), body),
-        }
-        extensions = {}
-        if ip:
-            parts = urlsplit(url)
-            port = f":{parts.port}" if parts.port else ""
-            headers["Host"] = parts.hostname + port
-            extensions["sni_hostname"] = parts.hostname
-            url = parts._replace(
-                netloc=(f"[{ip}]" if ":" in ip else ip) + port
-            ).geturl()
-        with httpx.Client(timeout=10) as client:
-            response = client.post(
-                url, content=body, headers=headers, extensions=extensions
+class WebhookOutbox(Repository):
+    RETRY_DELAYS_S = (60, 300, 1800, 7200, 43200)
+    sender = WebhookSender()
+
+    def enqueue(self, user_id: int, event: str, payload: dict) -> int:
+        subscribed_webhooks = self.db.scalars(
+            select(Webhook.id).where(Webhook.user_id == user_id, Webhook.events.any_() == event)
+        ).all()
+        for webhook_id in subscribed_webhooks:
+            self.db.add(WebhookDelivery(webhook_id=webhook_id, payload={"event": event, **payload}))
+        return len(subscribed_webhooks)
+
+    def deliver_due(self) -> None:
+        with httpx.Client(timeout=self.sender.TIMEOUT_S) as client:
+            while self.deliver_next(client):
+                pass
+
+    def deliver_next(self, client: httpx.Client) -> bool:
+        next_due_delivery = (
+            select(WebhookDelivery)
+            .where(
+                WebhookDelivery.status == "pending",
+                WebhookDelivery.next_attempt_at <= func.now(),
             )
-    except Exception as e:
-        return str(e) or type(e).__name__
-    return None if response.is_success else f"HTTP {response.status_code}"
+            .order_by(WebhookDelivery.id)
+            .limit(1)
+            .with_for_update(skip_locked=True, of=WebhookDelivery)
+        )
+        delivery = self.db.scalar(next_due_delivery)
+        if delivery is None:
+            return False
+        error = self.sender.send(client, delivery.webhook.url, delivery.webhook.secret, delivery.payload)
+        delivery.attempts += 1
+        delivery.status, retry_delay_s = self.outcome(error, delivery.attempts)
+        delivery.last_error = error
+        delivery.next_attempt_at = func.now() + timedelta(seconds=retry_delay_s)
+        self.db.commit()
+        log.info("webhook %s", delivery.status, extra={"delivery_id": delivery.id})
+        return True
 
-
-def deliver_due(db: psycopg.Connection) -> None:
-    while True:
-        with db.transaction():
-            row = db.execute(
-                """SELECT d.id, d.payload, d.attempts, w.url, w.secret
-                   FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
-                   WHERE d.status = 'pending' AND d.next_attempt_at <= now()
-                   ORDER BY d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED"""
-            ).fetchone()
-            if row is None:
-                return
-            error = _send(row["url"], row["secret"], row["payload"])
-            attempts = row["attempts"] + 1
-            status = (
-                "delivered"
-                if error is None
-                else "failed"
-                if attempts > len(RETRY_DELAYS)
-                else "pending"
-            )
-            delay = RETRY_DELAYS[attempts - 1] if status == "pending" else 0
-            db.execute(
-                """UPDATE webhook_deliveries SET status = %s, attempts = %s, last_error = %s,
-                   next_attempt_at = now() + make_interval(secs => %s) WHERE id = %s""",
-                (status, attempts, error, delay, row["id"]),
-            )
-            log.info("webhook %s", status, extra={"delivery_id": row["id"]})
+    def outcome(self, error: str | None, attempts: int) -> tuple[str, int]:
+        if error is None:
+            return "delivered", 0
+        if attempts > len(self.RETRY_DELAYS_S):
+            return "failed", 0
+        return "pending", self.RETRY_DELAYS_S[attempts - 1]

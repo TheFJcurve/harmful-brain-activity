@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification), growing into a service. It predicts the distribution of expert votes over 6 classes (seizure, LPD, GPD, LRDA, GRDA, other) for 50-second EEG windows, from band-power features per brain region, with LightGBM.
 
-The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slices 1 (features, split, LightGBM baseline) and 2 (ingest service) exist now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
+The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slices 1 (features, split, LightGBM baseline), 2 (ingest service) and 3 (viewer) exist now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
 
 ## Commands
 
@@ -19,7 +19,8 @@ python -m eeg.train --evaluate-test RUN_ID   # test KL for a run; refuses a seco
 pytest                               # synthetic-data tests, no download needed
 pytest tests/test_features.py::test_10hz_sine_lands_in_alpha   # single test
 mlflow ui --backend-store-uri sqlite:///mlflow.db
-WEBHOOK_ALLOW_PRIVATE=1 docker compose up -d --build              # Slice 2 stack
+docker compose -f compose.yml -f compose.dev.yml up -d --build   # stack in test mode (plain compose.yml = production)
+cd web && npm run build                                          # type-check + build the viewer
 EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py  # end to end; needs a promoted model
 ```
 
@@ -47,16 +48,31 @@ EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py  # end to end; n
 
 ## Architecture (Slice 2)
 
-- `app/services/` holds all service logic as plain functions taking a psycopg connection, one module per area: `keys`, `recordings` (store, read, delete, purge), `processing` (featurize, score, finish), `webhooks`, `limits` and `storage` (S3 client, AES-GCM). `api.py` (FastAPI) and `tasks.py` (Celery) are thin wrappers, so new endpoints and tasks call it rather than duplicating SQL.
-- The pool uses **autocommit**, so `with db.transaction()` is a real transaction. Group writes that must land together inside one.
-- `process_recording` looks up the `@production` model first (an MLflow outage raises, so the row stays `queued`), then claims the recording (`queued`, or `running` but untouched for 10 min → `running`). It featurizes 50 s windows at a 10 s stride with `eeg.features`, scores (a model with a different `feature_version` is refused), then `_finish` sets the status and queues `webhook_deliveries` rows in the same transaction. Inserts use `ON CONFLICT DO NOTHING`, and beat's `requeue_stuck` re-sends lost or abandoned jobs, so duplicates are harmless.
-- Uploads are parsed and validated in the API by `app/ingest.py` (Parquet in the Kaggle layout, or EDF). Header sizes are checked before decoding. Only the canonical signal is stored: float32 (19, n) at 200 Hz in µV, `np.save`'d and AES-GCM encrypted with the recording id as associated data (`storage.encrypt`, key `DATA_KEY`). The worker only decrypts and loads it, and never parses user files. `InvalidUpload` messages go back to the uploader as 422.
+- `app/services/` holds all service logic as classes (see `docs/adr/0001-service-objects.md`), one module per area. `api.py` (FastAPI) and `tasks.py` (Celery) are thin wrappers, so new endpoints and tasks call a service rather than duplicating SQL.
+  - Repositories subclass `base.Repository(db)`, which holds a SQLAlchemy `Session`: `ApiKeys`, `Accounts`, `Recordings`, `Webhooks`, `WebhookOutbox`, `RecordingProcessor`. They query through the ORM models in `app/models.py`; no raw SQL strings in app code (the CLI's `CREATE DATABASE mlflow` is the one exception, since it has no ORM form).
+  - The API returns Pydantic schemas from `app/schemas.py` (`from_attributes`), never ORM objects, so `secret_hmac`, `password_hash` and webhook secrets can't leak. `NewApiKey`/`NewWebhook` carry the secret once, at creation.
+  - Errors subclass `errors.UserError`, which carries `status_code` (and `headers`). One FastAPI handler turns them into responses, and `Cli.run` into `SystemExit`.
+  - Storage: `ObjectStore` → `EncryptedStore` (AES-GCM) → `SignalStore` (module singleton `signals`). Rate limits: `limits.limiter.check`.
+- `db.session()` yields one `Session` and commits on a clean exit (rolls back on an exception). The API's `_db` dependency uses `scope="function"`, so the commit happens before the response is sent. Long jobs (`RecordingProcessor`, `WebhookOutbox.deliver_next`) call `db.commit()` after each step that must be visible to other processes. Schema changes: edit `app/models.py`, then `alembic revision --autogenerate`; `alembic check` must report no differences.
+- `RecordingProcessor.process` looks up the `@production` model first (an MLflow outage raises, so the row stays `queued`), then claims the recording (`queued`, or `running` but untouched for 10 min → `running`). It featurizes 50 s windows at a 10 s stride with `eeg.features`, scores (a model with a different `feature_version` is refused), then `finish` sets the status and queues `webhook_deliveries` rows in the same transaction. Inserts use `ON CONFLICT DO NOTHING`, and beat's `requeue_stuck` re-sends lost or abandoned jobs, so duplicates are harmless.
+- `recordings.top_class` / `top_confidence` hold the single strongest class probability in any window, set by `RecordingProcessor.score` (migration 0006 backfilled older rows) and shown in the viewer's recordings list.
+- Uploads are parsed and validated in the API by `app/ingest.py`: `UploadFormat` subclasses `ParquetFormat` (Kaggle layout) and `EdfFormat`. Header sizes are checked before decoding. Only the canonical signal is stored: float32 (19, n) at 200 Hz in µV, `np.save`'d and AES-GCM encrypted with the recording id as associated data (key `DATA_KEY`). The worker only decrypts and loads it, and never parses user files. `InvalidUpload` messages go back to the uploader as 422.
 - `ProcessingError` messages are shown to the uploader. Any other exception becomes a generic "internal error", and the traceback is logged only.
-- Webhooks use an outbox: `deliver_due` locks one due row at a time (`FOR UPDATE SKIP LOCKED`), and beat retries every 30 s. `check_webhook_url` blocks non-HTTP and non-public addresses, unless `WEBHOOK_ALLOW_PRIVATE=1`, which only `compose.dev.yml` sets.
+- Webhooks use an outbox: `WebhookOutbox.deliver_due` locks one due row at a time (`FOR UPDATE SKIP LOCKED`), and beat retries every 30 s. `WebhookSender.check_url` blocks non-HTTP and non-public addresses, unless `WEBHOOK_ALLOW_PRIVATE=1`, which only `compose.dev.yml` sets.
 - API keys are `eeg_<prefix>_<secret>`. Only an HMAC-SHA256 of the secret, keyed with `API_KEY_PEPPER`, is stored. Lookup goes by `prefix`, the primary key. Keys expire (`expires_at`, 90 days by default).
-- Rate limits are fixed-window counters in Redis (`limits.over_limit`), applied in `api._user` (per key and per user) and on upload. The values live in `app/config.py`.
+- Rate limits are fixed-window counters in Redis, applied in `Principal.authenticate` (per key and per user), on upload, and on login (per client IP and per email+IP; uvicorn trusts `X-Forwarded-For` because only the proxy network reaches it). The values live in `app/config.py`.
 - Retention: beat runs `purge_expired` hourly and deletes recordings older than `RETENTION_DAYS`, including their S3 objects. `DELETE /v1/recordings/{id}` does the same for one recording.
 - Schema changes go in a new `migrations/versions/` file. `python -m app.cli init` (the `init` Compose service) applies them and creates the buckets.
-- psycopg_pool's `max_size` defaults to `min_size`. A request can hold two connections (the key check and the route), so keep `max_size` well above 1.
+- Auth and the route share one Session per request (`Principal.authenticate` depends on `DB`), so its connection is held for the whole request, uploads included. The engine pool is `pool_size=5, max_overflow=10`.
 - SeaweedFS replaces MinIO, because the `minio/minio` image is no longer published.
 - Networks: `eeg_internal`, `eeg_proxy` and `eeg_monitoring` are `internal: true`. Only `eeg_egress` reaches the internet, and only the `webhooks` worker (queue `webhooks`) is on it. It holds no `API_KEY_PEPPER` or `DATA_KEY`. App containers are `read_only`, with `cap_drop: ALL`. Nginx Proxy Manager joins `eeg_proxy` and Prometheus joins `eeg_monitoring`, both from `~/self-hosting`. No host ports are published.
+
+## Architecture (Slice 3: viewer)
+
+- The viewer (`web/`, React + uPlot, no router or state library) is built in the Dockerfile's `web` stage and served by the API as static files at `/`, so it is same-origin with `/v1`. `web/src/api.ts`'s `ApiClient` fires a signed-out event on any 401, which sends the app back to the login screen.
+- Logins: `services/accounts.py`. argon2id passwords on `users.password_hash`, set only via `cli set-password`. Emails are normalised by `Accounts.normalize` (migration 0005 lowercased existing rows). Sessions are random tokens, stored as SHA-256 in `sessions`. Unknown emails still run a hash, to equalise timing.
+- The session cookie is `__Host-eeg_session`. The API's `browser_writes_need_the_viewer_origin` middleware rejects any non-GET request that carries it, or that targets `/v1/session`, unless `Origin` equals `config.PUBLIC_ORIGIN`. This is the CSRF defence: `*.tail.sargun.ca` subdomains are same-site, so SameSite=Strict alone wouldn't stop a sibling site. The viewer's dev proxy rewrites `Origin` to match.
+- `User` = an API key or a session (`Principal`). `Viewer` = a viewer login only (`ViewerSession`). Account management (keys, password, sessions, deleting the account) uses `Viewer`, so a leaked API key can't mint keys or lock the owner out.
+- `Accounts.delete` erases the user's S3 objects and recording rows, then deletes the user row (cascading to everything else).
+- No Timescale signal tables (a deliberate change from the plan): `/signal` decrypts the S3 object (`SignalStore.recently_viewed`, LRU-cached for 1 recording per API process; the worker uses the uncached `load`) and `SignalStore.downsample` min/max-downsamples it. This keeps one encrypted copy of the medical data.
+- A CSP (`default-src 'self'`) is set on every response except the docs pages by `api.security_headers`, so the viewer must not load third-party scripts or styles.

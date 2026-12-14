@@ -84,7 +84,7 @@ The trained model is served by a Docker Compose stack: a FastAPI API, Celery wor
 
 No container publishes a host port. Every service sits on the internal network `eeg_internal`, which has no internet access. Only `eeg-api` and `eeg-mlflow` are reachable from outside the stack, through Nginx Proxy Manager on `eeg_proxy` (at https://eeg.tail.sargun.ca and https://mlflow.tail.sargun.ca). Prometheus scrapes `eeg-api:8000` and `eeg-celery-exporter:9808` over `eeg_monitoring`. Only `eeg-webhooks` can reach the internet (through `eeg_egress`), to send webhooks, and it holds no keys and never reads recordings. App containers run read-only, with all Linux capabilities dropped. Data lives in `./postgres_data` and `./seaweedfs_data`.
 
-Secrets come from `.env` (see `.env.example`); Compose refuses to start without them. Back up `.env`: without `DATA_KEY` the stored recordings can't be decrypted, and changing `API_KEY_PEPPER` invalidates every API key.
+Secrets come from `.env`: copy `.env.example` and fill every value. Generate the passwords and `API_KEY_PEPPER` with `python3 -c "import secrets; print(secrets.token_hex(24))"`, and `DATA_KEY` with `python3 -c "import secrets, base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"`. Set `PUBLIC_ORIGIN` only if the viewer moves off `https://eeg.tail.sargun.ca`. Compose refuses to start without the secrets. Back up `.env`: without `DATA_KEY` the stored recordings can't be decrypted, and changing `API_KEY_PEPPER` invalidates every API key.
 
 ```bash
 docker compose up -d --build
@@ -92,6 +92,7 @@ docker compose -f compose.yml -f compose.dev.yml up -d  # test mode: webhooks ma
 MLFLOW_TRACKING_URI=https://mlflow.tail.sargun.ca python -m eeg.train   # train into the server
 docker exec eeg-worker python -m app.cli promote RUN_ID     # serve that model
 docker exec eeg-worker python -m app.cli create-key you@example.com [--days 90]   # keys expire
+docker exec -it eeg-worker python -m app.cli set-password you@example.com    # viewer login
 ```
 
 With the key in `X-API-Key`:
@@ -102,6 +103,9 @@ With the key in `X-API-Key`:
 | `DELETE /v1/recordings/{id}` | Deletes the recording and everything derived from it |
 | `GET /v1/recordings/{id}` | Status: `queued`, `running`, `completed` or `failed` (with `error`) |
 | `GET /v1/recordings/{id}/predictions` | Class probabilities for each 50 s window, every 10 s |
+| `GET /v1/recordings` | Your recordings, newest first |
+| `GET /v1/me` | Your email, signup date and number of active sessions |
+| `GET /v1/recordings/{id}/signal?start_s&end_s&points` | The signal in that range, min/max downsampled to about `points` per channel |
 | `POST /v1/webhooks {url, events?}` | Calls `url` on `recording.completed` / `recording.failed`; returns the signing secret once |
 | `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` | List or remove webhooks |
 
@@ -111,7 +115,14 @@ With the key in `X-API-Key`:
 
 Every file needs at least 50 s of data, no infinite values, no channel more than 75% missing, and plausible microvolt amplitudes. Only the extracted signal is kept, never the file: filenames and EDF patient fields are discarded. Stored signals are encrypted with AES-256-GCM, and everything is deleted after 30 days.
 
-**Limits** (HTTP `429` with `Retry-After`): 60 requests a minute per key and 120 per user, 20 uploads an hour, 1 GB of uploads a day, 3 recordings processing at once, and 5 webhooks per user.
+**Viewer.** https://eeg.tail.sargun.ca/ shows your recordings, the prediction timeline and the raw signal; click the timeline or use ← → to move. You can upload and delete recordings there too. The **Account** page has three tabs:
+- **Profile:** your email, change password, log out other sessions, and delete the account with everything in it.
+- **API keys:** create a named key that expires in 30–365 days (shown once), see when each was last used, and revoke keys.
+- **Webhooks:** add one (its signing secret is shown once), list them, and delete them.
+
+Log in with the password set by `set-password` (12+ characters). The session cookie is HttpOnly, Secure and SameSite=Strict, and lasts 14 days. Writes with the cookie are accepted only when the browser's `Origin` is `PUBLIC_ORIGIN` (default `https://eeg.tail.sargun.ca`; set it in `.env` if the domain changes). Account endpoints (`/v1/keys`, `/v1/me/password`, `/v1/me/sessions`, `/v1/me/delete`) need a viewer login, so a leaked API key can't mint keys or lock you out. To work on the viewer: `cd web && npm install && npm run dev` (proxies `/v1` to `EEG_API_URL`, default the stack above).
+
+**Limits** (HTTP `429` with `Retry-After`): 60 requests a minute per key and 120 per user, 20 uploads an hour, 1 GB of uploads a day, 3 recordings processing at once, 5 webhooks per user, 10 active API keys per user, and 10 login (or password-check) attempts per 15 minutes.
 
 Each webhook carries `X-EEG-Signature: t=<unix time>,v1=<hex HMAC-SHA256(secret, "<t>." + body)>`. Failed deliveries are retried after 1 m, 5 m, 30 m, 2 h and 12 h.
 
@@ -129,7 +140,8 @@ Alert rules for Grafana live in `~/self-hosting/grafana/provisioning/alerting/ee
 | `eeg/features.py` | Montage, filtering and band-power features (shared by training and, later, the service) |
 | `eeg/dataset.py` | Vote labels, the patient split, and the feature-table builder |
 | `eeg/train.py` | LightGBM training, the KL metric, and the one-time test evaluation |
-| `app/` | The service: `services/` (all logic, one module per area), `api.py` (routes), `tasks.py` (Celery), `cli.py` (init, keys, promote) |
+| `app/` | The service: `services/` (all logic, one module per area), `api.py` (routes), `tasks.py` (Celery), `cli.py` (init, keys, passwords, promote) |
+| `web/` | The viewer: React + uPlot, built into the API image |
 | `migrations/` | Database schema (Alembic) |
 | `compose.yml`, `Dockerfile` | The local service stack |
 | `splits.csv` | Fixed patient → train/val/test assignment |

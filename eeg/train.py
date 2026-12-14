@@ -61,9 +61,7 @@ def _mlflow_setup() -> None:
     server = os.environ.get("MLFLOW_TRACKING_URI")
     mlflow.set_tracking_uri(server or f"sqlite:///{MLFLOW_DB}")
     if mlflow.get_experiment_by_name(EXPERIMENT) is None:
-        mlflow.create_experiment(
-            EXPERIMENT, artifact_location=None if server else MLFLOW_ARTIFACTS.as_uri()
-        )
+        mlflow.create_experiment(EXPERIMENT, artifact_location=None if server else MLFLOW_ARTIFACTS.as_uri())
     mlflow.set_experiment(EXPERIMENT)
 
 
@@ -88,12 +86,8 @@ def train(sharpness: float = SHARPNESS) -> None:
                 votes_val,
                 booster.predict(x_val, num_iteration=booster.best_iteration),
             ),
-            "val_kl_uniform": kl_divergence(
-                p_val, np.full_like(p_val, 1 / len(CLASSES))
-            ),
-            "val_kl_prior": kl_divergence(
-                p_val, np.broadcast_to(p_train.mean(axis=0), p_val.shape)
-            ),
+            "val_kl_uniform": kl_divergence(p_val, np.full_like(p_val, 1 / len(CLASSES))),
+            "val_kl_prior": kl_divergence(p_val, np.broadcast_to(p_train.mean(axis=0), p_val.shape)),
             "best_iteration": booster.best_iteration,
         }
         mlflow.log_params(
@@ -116,14 +110,10 @@ def evaluate_test(run_id: str) -> None:
     client = mlflow.MlflowClient()
     run = client.get_run(run_id)
     if "test_kl" in run.data.metrics:
-        raise SystemExit(
-            f"run {run_id} was already scored on test: test_kl={run.data.metrics['test_kl']:.4f}"
-        )
+        raise SystemExit(f"run {run_id} was already scored on test: test_kl={run.data.metrics['test_kl']:.4f}")
     run_version = run.data.params.get("feature_version")
     if run_version != FEATURE_VERSION:
-        raise SystemExit(
-            f"run {run_id} used feature version {run_version}, current is {FEATURE_VERSION}"
-        )
+        raise SystemExit(f"run {run_id} used feature version {run_version}, current is {FEATURE_VERSION}")
     booster = mlflow.lightgbm.load_model(f"runs:/{run_id}/model")
     x_test, votes_test = load("test")
     scores = _scores("test", votes_test, booster.predict(x_test))

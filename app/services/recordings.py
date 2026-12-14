@@ -1,88 +1,72 @@
-"""Storing, reading and deleting a user's recordings."""
-
-import io
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import numpy as np
-import psycopg
+from sqlalchemy import ColumnElement, delete, func, select
 
 from app import config
-from app.db import connection
-from app.services.storage import encrypt, s3
+from app.models import Prediction, Recording
+from app.services.base import Repository
+from app.services.errors import Conflict, NotFound
+from app.services.storage import signals
 from eeg.config import EEG_SAMPLE_RATE
 from eeg.dataset import CLASSES
 
+PROCESSING = ("queued", "running")
 
-def create_recording(user_id: int, signal: np.ndarray) -> UUID:
-    recording_id = uuid4()
-    buffer = io.BytesIO()
-    np.save(buffer, signal, allow_pickle=False)
-    s3().put_object(
-        Bucket=config.UPLOAD_BUCKET,
-        Key=str(recording_id),
-        Body=encrypt(recording_id, buffer.getvalue()),
-    )
-    with connection() as db:
-        db.execute(
-            "INSERT INTO recordings (id, user_id, duration_s) VALUES (%s, %s, %s)",
-            (recording_id, user_id, signal.shape[1] / EEG_SAMPLE_RATE),
+
+class Recordings(Repository):
+    def create(self, user_id: int, signal: np.ndarray) -> Recording:
+        recording_id = uuid4()
+        signals.save(recording_id, signal)
+        recording = Recording(
+            id=recording_id,
+            user_id=user_id,
+            duration_s=signal.shape[1] / EEG_SAMPLE_RATE,
         )
-    return recording_id
+        self.db.add(recording)
+        self.db.flush()
+        return recording
 
+    def get(self, user_id: int, recording_id: UUID) -> Recording:
+        recording = self.db.get(Recording, recording_id)
+        if recording is None or recording.user_id != user_id:
+            raise NotFound("recording not found")
+        return recording
 
-def active_recordings(db: psycopg.Connection, user_id: int) -> int:
-    return db.execute(
-        "SELECT count(*) AS n FROM recordings WHERE user_id = %s AND status IN ('queued', 'running')",
-        (user_id,),
-    ).fetchone()["n"]
+    def for_user(self, user_id: int) -> list[Recording]:
+        query = select(Recording).where(Recording.user_id == user_id).order_by(Recording.created_at.desc()).limit(200)
+        return self.db.scalars(query).all()
 
+    def active(self, user_id: int) -> int:
+        return self.db.scalar(
+            select(func.count()).where(Recording.user_id == user_id, Recording.status.in_(PROCESSING))
+        )
 
-def delete_recording(db: psycopg.Connection, user_id: int, recording_id: UUID) -> bool:
-    with db.transaction():
-        deleted = db.execute(
-            "DELETE FROM recordings WHERE id = %s AND user_id = %s",
-            (recording_id, user_id),
-        ).rowcount
-    if deleted:
-        s3().delete_object(Bucket=config.UPLOAD_BUCKET, Key=str(recording_id))
-    return deleted == 1
+    def predictions(self, user_id: int, recording_id: UUID) -> dict:
+        recording = self.get(user_id, recording_id)
+        if recording.status != "completed":
+            raise Conflict(f"recording is {recording.status}")
+        rows = self.db.scalars(
+            select(Prediction)
+            .where(
+                Prediction.recording_id == recording_id,
+                Prediction.model_version == recording.model_version,
+            )
+            .order_by(Prediction.window_start_s)
+        )
+        windows = [{"window_start_s": p.window_start_s, **dict(zip(CLASSES, p.probabilities))} for p in rows]
+        return {"model_version": recording.model_version, "windows": windows}
 
+    def delete(self, user_id: int, recording_id: UUID) -> None:
+        if not self.erase(Recording.id == recording_id, Recording.user_id == user_id):
+            raise NotFound("recording not found")
 
-def purge_expired(db: psycopg.Connection) -> int:
-    with db.transaction():
-        rows = db.execute(
-            "DELETE FROM recordings WHERE created_at < now() - make_interval(days => %s) RETURNING id",
-            (config.RETENTION_DAYS,),
-        ).fetchall()
-    for row in rows:
-        s3().delete_object(Bucket=config.UPLOAD_BUCKET, Key=str(row["id"]))
-    return len(rows)
+    def purge_expired(self) -> None:
+        self.erase(Recording.created_at < func.now() - timedelta(days=config.RETENTION_DAYS))
 
-
-def get_recording(
-    db: psycopg.Connection,
-    user_id: int,
-    recording_id: UUID,
-) -> dict | None:
-    return db.execute(
-        """SELECT id, status, error, duration_s, model_version, created_at, updated_at
-           FROM recordings WHERE id = %s AND user_id = %s""",
-        (recording_id, user_id),
-    ).fetchone()
-
-
-def get_predictions(
-    db: psycopg.Connection, recording_id: UUID, model_version: str
-) -> list[dict]:
-    rows = db.execute(
-        """SELECT window_start_s, probabilities FROM predictions
-           WHERE recording_id = %s AND model_version = %s ORDER BY window_start_s""",
-        (recording_id, model_version),
-    ).fetchall()
-    return [
-        {
-            "window_start_s": r["window_start_s"],
-            **dict(zip(CLASSES, r["probabilities"])),
-        }
-        for r in rows
-    ]
+    def erase(self, *where: ColumnElement[bool]) -> int:
+        ids = self.db.scalars(select(Recording.id).where(*where)).all()
+        signals.delete_many(ids)
+        self.db.execute(delete(Recording).where(Recording.id.in_(ids)))
+        return len(ids)

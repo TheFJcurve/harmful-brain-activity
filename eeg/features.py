@@ -49,9 +49,7 @@ BANDS = {
 }
 
 LEFT, RIGHT = list(range(8)), list(range(8, 16))
-COHERENCE_PAIRS = list(zip(LEFT, RIGHT)) + [
-    (i, i + 4) for i in (0, 1, 2, 3, 8, 9, 10, 11)
-]
+COHERENCE_PAIRS = list(zip(LEFT, RIGHT)) + [(i, i + 4) for i in (0, 1, 2, 3, 8, 9, 10, 11)]
 
 _A = [ELECTRODES.index(a) for a, _ in BIPOLAR]
 _B = [ELECTRODES.index(b) for _, b in BIPOLAR]
@@ -62,9 +60,7 @@ _FILTER = np.vstack(
     ]
 )
 _NPERSEG = 2 * EEG_SAMPLE_RATE
-_CENTER = slice(
-    (EEG_WINDOW - 10 * EEG_SAMPLE_RATE) // 2, (EEG_WINDOW + 10 * EEG_SAMPLE_RATE) // 2
-)
+_CENTER = slice((EEG_WINDOW - 10 * EEG_SAMPLE_RATE) // 2, (EEG_WINDOW + 10 * EEG_SAMPLE_RATE) // 2)
 _EPS = 1e-6
 _CHUNK = 64
 
@@ -73,21 +69,9 @@ def _names() -> list[str]:
     bands = list(BANDS)
     names = [f"logpow_{d}_{b}" for d in DERIVATIONS for b in bands]
     names += [f"relpow_{d}_{b}" for d in DERIVATIONS for b in bands]
-    names += [
-        f"asym_{DERIVATIONS[l]}_{DERIVATIONS[r]}_{b}"
-        for l, r in zip(LEFT, RIGHT)
-        for b in bands
-    ]
-    names += [
-        f"ratio_{d}_{r}"
-        for d in DERIVATIONS
-        for r in ("theta_alpha", "delta_alpha", "slow_fast")
-    ]
-    names += [
-        f"coh_{DERIVATIONS[i]}_{DERIVATIONS[j]}_{b}"
-        for i, j in COHERENCE_PAIRS
-        for b in bands
-    ]
+    names += [f"asym_{DERIVATIONS[l]}_{DERIVATIONS[r]}_{b}" for l, r in zip(LEFT, RIGHT) for b in bands]
+    names += [f"ratio_{d}_{r}" for d in DERIVATIONS for r in ("theta_alpha", "delta_alpha", "slow_fast")]
+    names += [f"coh_{DERIVATIONS[i]}_{DERIVATIONS[j]}_{b}" for i, j in COHERENCE_PAIRS for b in bands]
     names += [f"center_logpow_{d}_{b}" for d in DERIVATIONS for b in bands]
     names += [f"center_relpow_{d}_{b}" for d in DERIVATIONS for b in bands]
     return names
@@ -103,10 +87,7 @@ def clean(recording: pd.DataFrame) -> np.ndarray:
 
 def _per_band(freqs: np.ndarray, spectrum: np.ndarray, reducer) -> np.ndarray:
     return np.stack(
-        [
-            reducer(spectrum[..., (freqs >= lo) & (freqs < hi)])
-            for lo, hi in BANDS.values()
-        ],
+        [reducer(spectrum[..., (freqs >= lo) & (freqs < hi)]) for lo, hi in BANDS.values()],
         axis=-1,
     )
 
@@ -135,9 +116,7 @@ def window_features(windows: np.ndarray) -> np.ndarray:
     )
     i, j = zip(*COHERENCE_PAIRS)
     with np.errstate(invalid="ignore", divide="ignore"):
-        cfreqs, coh = signal.coherence(
-            windows[:, i], windows[:, j], fs=EEG_SAMPLE_RATE, nperseg=_NPERSEG, axis=-1
-        )
+        cfreqs, coh = signal.coherence(windows[:, i], windows[:, j], fs=EEG_SAMPLE_RATE, nperseg=_NPERSEG, axis=-1)
     coherence = _per_band(cfreqs, np.nan_to_num(coh), lambda c: c.mean(-1))
     parts = (
         log_power,
@@ -148,9 +127,7 @@ def window_features(windows: np.ndarray) -> np.ndarray:
         center_log_power,
         center_relative,
     )
-    return np.concatenate([p.reshape(len(windows), -1) for p in parts], axis=1).astype(
-        np.float32
-    )
+    return np.concatenate([p.reshape(len(windows), -1) for p in parts], axis=1).astype(np.float32)
 
 
 def recording_features(recording: pd.DataFrame, offsets_seconds) -> np.ndarray:
@@ -159,8 +136,7 @@ def recording_features(recording: pd.DataFrame, offsets_seconds) -> np.ndarray:
     if len(starts) and (starts.min() < 0 or starts.max() + EEG_WINDOW > x.shape[1]):
         raise ValueError(f"a window falls outside the {x.shape[1]}-sample recording")
     chunks = [
-        np.stack([x[:, s : s + EEG_WINDOW] for s in starts[k : k + _CHUNK]])
-        for k in range(0, len(starts), _CHUNK)
+        np.stack([x[:, s : s + EEG_WINDOW] for s in starts[k : k + _CHUNK]]) for k in range(0, len(starts), _CHUNK)
     ]
     return (
         np.concatenate([window_features(c) for c in chunks])

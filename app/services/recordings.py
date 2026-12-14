@@ -1,6 +1,5 @@
-"""Storing, reading and deleting a user's recordings."""
-
 import io
+import warnings
 from uuid import UUID, uuid4
 
 import numpy as np
@@ -8,9 +7,10 @@ import psycopg
 
 from app import config
 from app.db import connection
-from app.services.storage import encrypt, s3
+from app.services.storage import decrypt, encrypt, s3
 from eeg.config import EEG_SAMPLE_RATE
 from eeg.dataset import CLASSES
+from eeg.features import ELECTRODES
 
 
 def create_recording(user_id: int, signal: np.ndarray) -> UUID:
@@ -30,6 +30,47 @@ def create_recording(user_id: int, signal: np.ndarray) -> UUID:
     return recording_id
 
 
+def load_signal(recording_id: UUID) -> np.ndarray:
+    blob = (
+        s3()
+        .get_object(Bucket=config.UPLOAD_BUCKET, Key=str(recording_id))["Body"]
+        .read()
+    )
+    return np.load(io.BytesIO(decrypt(recording_id, blob)), allow_pickle=False)
+
+
+def signal_view(signal: np.ndarray, start_s: float, end_s: float, points: int) -> dict:
+    a, b = (
+        np.clip([start_s, end_s], 0, signal.shape[1] / EEG_SAMPLE_RATE)
+        * EEG_SAMPLE_RATE
+    ).astype(int)
+    x, step_s = signal[:, a:b], 1 / EEG_SAMPLE_RATE
+    bucket = -(-x.shape[1] // max(points // 2, 1))
+    if bucket > 1:
+        blocks = x[:, : x.shape[1] // bucket * bucket].reshape(len(x), -1, bucket)
+        with warnings.catch_warnings(action="ignore"):
+            x = np.stack([np.nanmin(blocks, 2), np.nanmax(blocks, 2)], 2).reshape(
+                len(x), -1
+            )
+        step_s = bucket / 2 / EEG_SAMPLE_RATE
+    data = np.round(x, 1).astype(object)
+    data[np.isnan(x)] = None  # JSON has no NaN
+    return {
+        "start_s": a / EEG_SAMPLE_RATE,
+        "step_s": step_s,
+        "channels": ELECTRODES,
+        "data": data.tolist(),
+    }
+
+
+def list_recordings(db: psycopg.Connection, user_id: int) -> list[dict]:
+    return db.execute(
+        """SELECT id, status, duration_s, created_at FROM recordings
+           WHERE user_id = %s ORDER BY created_at DESC LIMIT 200""",
+        (user_id,),
+    ).fetchall()
+
+
 def active_recordings(db: psycopg.Connection, user_id: int) -> int:
     return db.execute(
         "SELECT count(*) AS n FROM recordings WHERE user_id = %s AND status IN ('queued', 'running')",
@@ -46,6 +87,18 @@ def delete_recording(db: psycopg.Connection, user_id: int, recording_id: UUID) -
     if deleted:
         s3().delete_object(Bucket=config.UPLOAD_BUCKET, Key=str(recording_id))
     return deleted == 1
+
+
+def delete_user(db: psycopg.Connection, user_id: int) -> None:
+    with db.transaction():
+        rows = db.execute(
+            "SELECT id FROM recordings WHERE user_id = %s", (user_id,)
+        ).fetchall()
+        db.execute(
+            "DELETE FROM users WHERE id = %s", (user_id,)
+        )  # cascades to everything else
+    for row in rows:
+        s3().delete_object(Bucket=config.UPLOAD_BUCKET, Key=str(row["id"]))
 
 
 def purge_expired(db: psycopg.Connection) -> int:

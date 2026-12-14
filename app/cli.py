@@ -1,4 +1,5 @@
 import argparse
+import getpass
 import sys
 
 import mlflow
@@ -7,7 +8,7 @@ from alembic.config import Config
 
 from app import config
 from app.db import connection
-from app.services import keys, storage
+from app.services import keys, sessions, storage
 from eeg.config import ROOT
 
 parser = argparse.ArgumentParser(prog="python -m app.cli")
@@ -24,9 +25,14 @@ sub.add_parser(
     "revoke-key", help="revoke a key by its prefix (eeg_<prefix>_...)"
 ).add_argument("prefix")
 sub.add_parser(
+    "set-password", help="create a user if needed and set their viewer password (read from stdin if piped)"
+).add_argument("email")
+sub.add_parser(
     "promote", help=f"register a run's model and mark it @{config.MODEL_ALIAS}"
 ).add_argument("run_id")
 args = parser.parse_args()
+if hasattr(args, "email"):
+    args.email = args.email.strip().lower()  # login lowercases too
 
 if args.cmd == "init":
     command.upgrade(Config(str(ROOT / "alembic.ini")), "head")
@@ -49,6 +55,13 @@ elif args.cmd == "revoke-key":
             if keys.revoke_api_key(db, args.prefix)
             else "no active key with that prefix"
         )
+elif args.cmd == "set-password":
+    password = getpass.getpass() if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+    with connection() as db:
+        try:
+            sessions.set_password(db, args.email, password)
+        except ValueError as e:
+            raise SystemExit(str(e)) from e
 elif args.cmd == "promote":
     version = mlflow.register_model(
         f"runs:/{args.run_id}/model", config.MODEL_NAME

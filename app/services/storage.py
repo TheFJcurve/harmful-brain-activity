@@ -1,5 +1,3 @@
-"""S3 client and encryption of stored recordings."""
-
 import base64
 import functools
 import secrets

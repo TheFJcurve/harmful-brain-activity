@@ -1,7 +1,4 @@
-"""Featurizing and scoring a recording with the @production model."""
-
 import functools
-import io
 import json
 import logging
 from uuid import UUID
@@ -12,7 +9,7 @@ import pandas as pd
 import psycopg
 
 from app import config
-from app.services.storage import decrypt, s3
+from app.services.recordings import load_signal
 from eeg.config import EEG_SAMPLE_RATE, EEG_WINDOW
 from eeg.features import ELECTRODES, FEATURE_NAMES, FEATURE_VERSION, recording_features
 
@@ -34,20 +31,10 @@ def window_starts(n_samples: int) -> np.ndarray:
     )
 
 
-def _load_signal(recording_id: UUID) -> pd.DataFrame:
-    blob = (
-        s3()
-        .get_object(Bucket=config.UPLOAD_BUCKET, Key=str(recording_id))["Body"]
-        .read()
-    )
-    signal = np.load(io.BytesIO(decrypt(recording_id, blob)), allow_pickle=False)
-    return pd.DataFrame(signal.T, columns=ELECTRODES)
-
-
 def featurize(
     db: psycopg.Connection, recording_id: UUID
 ) -> tuple[np.ndarray, np.ndarray]:
-    recording = _load_signal(recording_id)
+    recording = pd.DataFrame(load_signal(recording_id).T, columns=ELECTRODES)
     starts = window_starts(len(recording))
     features = recording_features(recording, starts)
     with db.transaction():
@@ -73,7 +60,7 @@ def production_model() -> tuple[str, object]:
         mv = client.get_model_version_by_alias(config.MODEL_NAME, config.MODEL_ALIAS)
     except mlflow.exceptions.MlflowException as e:
         if e.error_code not in ("RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"):
-            raise  # MLflow is down: let the task fail so the recording stays queued and is retried
+            raise
         raise ProcessingError(f"no model is marked @{config.MODEL_ALIAS} yet") from e
     if client.get_run(mv.run_id).data.params.get("feature_version") != FEATURE_VERSION:
         raise ProcessingError(

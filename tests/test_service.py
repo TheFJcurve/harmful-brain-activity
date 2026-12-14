@@ -2,6 +2,7 @@ import hashlib
 import hmac
 
 import httpx
+import numpy as np
 import pytest
 
 from app import config
@@ -79,3 +80,20 @@ def test_api_key_digest_needs_the_pepper(monkeypatch):
     first = keys._key_digest("secret")
     monkeypatch.setattr(config, "API_KEY_PEPPER", "p2")
     assert keys._key_digest("secret") != first
+
+
+def test_signal_view_keeps_peaks_and_clips_the_range():
+    from app.services.recordings import signal_view
+
+    signal = np.zeros((19, 60 * EEG_SAMPLE_RATE), dtype="float32")
+    signal[3, 10 * EEG_SAMPLE_RATE + 7] = 500  # one-sample spike
+    signal[5, :] = np.nan
+    view = signal_view(signal, 5, 100, points=200)
+    data = np.array(view["data"], dtype=float)
+    assert view["start_s"] == 5 and data.shape == (19, 200)
+    assert data[3].max() == 500  # min/max buckets keep the spike
+    assert np.isnan(data[5]).all() and view["data"][5][0] is None
+    assert view["step_s"] * data.shape[1] == pytest.approx(55, rel=0.01)
+
+    raw = signal_view(signal, 0, 1, points=2000)  # fewer samples than points: no downsampling
+    assert len(raw["data"][0]) == EEG_SAMPLE_RATE and raw["step_s"] == 1 / EEG_SAMPLE_RATE

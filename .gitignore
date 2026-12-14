@@ -11,3 +11,5 @@ mlruns
 postgres_data
 seaweedfs_data
 .env
+web/node_modules
+web/dist

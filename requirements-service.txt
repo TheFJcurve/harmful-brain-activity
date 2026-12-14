@@ -16,3 +16,4 @@ httpx
 prometheus-fastapi-instrumentator
 cryptography
 redis
+argon2-cffi

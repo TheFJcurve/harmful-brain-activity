@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An entry for the Kaggle competition [HMS – Harmful Brain Activity Classification](https://www.kaggle.com/competitions/hms-harmful-brain-activity-classification), growing into a service. It predicts the distribution of expert votes over 6 classes (seizure, LPD, GPD, LRDA, GRDA, other) for 50-second EEG windows, from band-power features per brain region, with LightGBM.
 
-The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slices 1 (features, split, LightGBM baseline) and 2 (ingest service) exist now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
+The agreed target architecture is "Design B": FastAPI + a shared `services/` layer, Celery on Redis, Postgres + TimescaleDB, MinIO, MLflow, API keys + user logins, signed webhooks, and a React + uPlot viewer. It is built in vertical slices, and **Slices 1 (features, split, LightGBM baseline), 2 (ingest service) and 3 (viewer) exist now**. The full plan, with decisions and verification steps per slice, is at `~/.claude/plans/i-wish-to-do-iterative-codd-of-5910b396-9c92-4727-bb20-d9008b273493.md`.
 
 ## Commands
 
@@ -19,7 +19,8 @@ python -m eeg.train --evaluate-test RUN_ID   # test KL for a run; refuses a seco
 pytest                               # synthetic-data tests, no download needed
 pytest tests/test_features.py::test_10hz_sine_lands_in_alpha   # single test
 mlflow ui --backend-store-uri sqlite:///mlflow.db
-WEBHOOK_ALLOW_PRIVATE=1 docker compose up -d --build              # Slice 2 stack
+docker compose -f compose.yml -f compose.dev.yml up -d --build   # stack in test mode (plain compose.yml = production)
+cd web && npm run build                                          # type-check + build the viewer
 EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py  # end to end; needs a promoted model
 ```
 
@@ -60,3 +61,13 @@ EEG_API_URL=https://eeg.tail.sargun.ca pytest tests/test_e2e.py  # end to end; n
 - psycopg_pool's `max_size` defaults to `min_size`. A request can hold two connections (the key check and the route), so keep `max_size` well above 1.
 - SeaweedFS replaces MinIO, because the `minio/minio` image is no longer published.
 - Networks: `eeg_internal`, `eeg_proxy` and `eeg_monitoring` are `internal: true`. Only `eeg_egress` reaches the internet, and only the `webhooks` worker (queue `webhooks`) is on it. It holds no `API_KEY_PEPPER` or `DATA_KEY`. App containers are `read_only`, with `cap_drop: ALL`. Nginx Proxy Manager joins `eeg_proxy` and Prometheus joins `eeg_monitoring`, both from `~/self-hosting`. No host ports are published.
+
+## Architecture (Slice 3: viewer)
+
+- The viewer (`web/`, React + uPlot, no router or state library) is built in the Dockerfile's `web` stage and served by the API as static files at `/`, so it is same-origin with `/v1`.
+- Logins: `services/sessions.py`. argon2id passwords on `users.password_hash`, set only via `cli set-password`. Sessions are random tokens, stored as SHA-256 in `sessions`. Unknown emails still run a hash, to equalise timing.
+- `api._auth` accepts the `eeg_session` cookie for GET, and for writes only when `Origin` equals `config.PUBLIC_ORIGIN`. This is the CSRF defence: `*.tail.sargun.ca` subdomains are same-site, so SameSite=Strict alone wouldn't stop a sibling site. The viewer's dev proxy rewrites `Origin` to match.
+- `User` = an API key or a session. `Session` = a viewer login only. Account management (keys, password, sessions, deleting the account) uses `Session`, so a leaked API key can't mint keys or lock the owner out.
+- `recordings.delete_user` deletes the user row (cascading to everything else) and then their S3 objects.
+- No Timescale signal tables (a deliberate change from the plan): `/signal` decrypts the S3 object (`recordings.load_signal`, LRU-cached for 2 recordings in the API process) and `recordings.signal_view` min/max-downsamples it. This keeps one encrypted copy of the medical data.
+- A CSP (`default-src 'self'`) is set on every response by `api.security_headers`, so the viewer must not load third-party scripts or styles.

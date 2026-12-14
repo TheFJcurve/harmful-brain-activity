@@ -7,6 +7,7 @@ x-env: &env
   S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set in .env}
   S3_SECRET_KEY: ${S3_SECRET_KEY:?set in .env}
   MLFLOW_TRACKING_URI: http://mlflow:5000
+  PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://eeg.tail.sargun.ca}  # where the viewer is served; change when going public
 
 x-secrets: &secrets
   API_KEY_PEPPER: ${API_KEY_PEPPER:?set in .env}

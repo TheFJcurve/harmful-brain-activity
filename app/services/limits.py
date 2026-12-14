@@ -1,5 +1,3 @@
-"""Fixed-window rate limits in Redis."""
-
 import functools
 import time
 

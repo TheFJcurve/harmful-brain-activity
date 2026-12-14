@@ -45,10 +45,13 @@ def hooks():
     server.shutdown()
 
 
-def new_key(days: int = 1) -> str:
-    command = ["docker", "exec", "eeg-worker", "python", "-m", "app.cli", "create-key",
-               f"e2e-{uuid.uuid4()}@example.test", "--days", str(days)]  # fmt: skip
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+def cli(*args: str, stdin: str | None = None) -> str:
+    command = ["docker", "exec", "-i", "eeg-worker", "python", "-m", "app.cli", *args]
+    return subprocess.run(command, input=stdin, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def new_key(days: int = 1, email: str | None = None) -> str:
+    return cli("create-key", email or f"e2e-{uuid.uuid4()}@example.test", "--days", str(days))
 
 
 def upload(key: str, content: bytes, expect: int = 202) -> dict:
@@ -96,6 +99,75 @@ def test_upload_to_signed_webhook_and_predictions(hooks):
 
     assert httpx.delete(f"{API}/v1/recordings/{good}", headers=headers).status_code == 204
     assert httpx.get(f"{API}/v1/recordings/{good}", headers=headers).status_code == 404
+
+
+def test_viewer_login_reads_only():
+    email, password = f"e2e-{uuid.uuid4()}@example.test", "correct horse battery"
+    key = new_key(email=email)
+    cli("set-password", email, stdin=password + "\n")
+    buffer = io.BytesIO()
+    recording(60, lambda i, e, t: 40 * np.sin(2 * np.pi * 10 * t)).astype("float32").to_parquet(buffer)
+    recording_id = upload(key, buffer.getvalue())["id"]
+
+    page = httpx.get(f"{API}/")
+    assert page.status_code == 200 and '<div id="root">' in page.text
+    assert "default-src 'self'" in page.headers["Content-Security-Policy"]
+
+    with httpx.Client(base_url=API) as browser:
+        assert browser.post("/v1/session", json={"email": email, "password": "wrong password!"}).status_code == 401
+        login = browser.post("/v1/session", json={"email": email.upper(), "password": password})
+        assert login.status_code == 204, login.text
+        assert "HttpOnly" in login.headers["set-cookie"] and "SameSite=strict" in login.headers["set-cookie"]
+
+        assert recording_id in [r["id"] for r in browser.get("/v1/recordings").json()]
+        signal = browser.get(f"/v1/recordings/{recording_id}/signal", params={"start_s": 50, "end_s": 70, "points": 100}).json()
+        assert signal["start_s"] == 50 and len(signal["channels"]) == 19 and len(signal["data"][0]) == 100
+        assert max(signal["data"][0]) == pytest.approx(40, abs=1)
+
+        # without the viewer's Origin, the cookie can't upload or delete
+        assert browser.delete(f"/v1/recordings/{recording_id}").status_code == 401
+        assert browser.post("/v1/recordings", files={"file": ("r", buffer.getvalue())}).status_code == 401
+
+        assert browser.delete("/v1/session").status_code == 204
+        assert browser.get("/v1/recordings").status_code == 401
+
+    other = httpx.get(f"{API}/v1/recordings/{recording_id}/signal", headers={"X-API-Key": new_key()})
+    assert other.status_code == 404
+
+
+def test_account_writes_need_the_viewer_origin():
+    email, password = f"e2e-{uuid.uuid4()}@example.test", "correct horse battery"
+    first_key = new_key(email=email)
+    cli("set-password", email, stdin=password + "\n")
+    ours, sibling = {"Origin": API}, {"Origin": "https://grafana.tail.sargun.ca"}
+
+    with httpx.Client(base_url=API) as browser:
+        assert browser.post("/v1/session", json={"email": email, "password": password}).status_code == 204
+        assert browser.get("/v1/me").json()["email"] == email
+
+        assert browser.post("/v1/keys", json={"name": "x"}).status_code == 401  # no Origin
+        assert browser.post("/v1/keys", json={"name": "x"}, headers=sibling).status_code == 401
+        created = browser.post("/v1/keys", json={"name": "lab", "days": 30}, headers=ours)
+        assert created.status_code == 201, created.text
+        key = created.json()["key"]
+        assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": key}).status_code == 200
+        listed = {k["prefix"]: k for k in browser.get("/v1/keys").json()}
+        assert listed[key.split("_")[1]]["name"] == "lab" and listed[key.split("_")[1]]["last_used_at"]
+
+        # an API key can't manage the account
+        assert httpx.post(f"{API}/v1/keys", headers={"X-API-Key": key}, json={}).status_code == 403
+        assert browser.delete(f"/v1/keys/{key.split('_')[1]}", headers=ours).status_code == 204
+        assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": key}).status_code == 401
+
+        wrong = {"current_password": "not it at all", "new_password": "another long password"}
+        assert browser.put("/v1/me/password", json=wrong, headers=ours).status_code == 403
+        change = {"current_password": password, "new_password": "another long password"}
+        assert browser.put("/v1/me/password", json=change, headers=ours).status_code == 204
+        assert browser.get("/v1/me").status_code == 200  # this session survives
+
+        assert browser.post("/v1/me/delete", json={"password": "another long password"}, headers=ours).status_code == 204
+        assert browser.get("/v1/me").status_code == 401
+    assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": first_key}).status_code == 401
 
 
 def test_expired_keys_are_refused():

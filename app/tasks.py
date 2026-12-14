@@ -4,7 +4,7 @@ from celery import Celery
 
 from app.config import REDIS_URL
 from app.db import connection, setup_logging
-from app.services import processing, recordings, webhooks
+from app.services import processing, recordings, sessions, webhooks
 
 setup_logging()
 celery = Celery("eeg", broker=REDIS_URL)
@@ -47,3 +47,4 @@ def requeue_stuck() -> None:
 def purge_expired() -> None:
     with connection() as db:
         recordings.purge_expired(db)
+        sessions.purge_expired(db)

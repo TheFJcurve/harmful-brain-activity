@@ -1,5 +1,3 @@
-"""Webhook registration and signed delivery through the outbox table."""
-
 import hashlib
 import hmac
 import ipaddress

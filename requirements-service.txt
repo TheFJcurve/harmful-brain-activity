@@ -3,6 +3,7 @@ pandas~=2.2.3
 scipy~=1.13.1
 pyarrow<20
 lightgbm
+keras~=3.8.0
 mlflow>=3
 fastapi
 uvicorn[standard]

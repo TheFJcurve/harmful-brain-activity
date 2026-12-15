@@ -1,7 +1,6 @@
 -r requirements-service.txt
 ipykernel
-tensorflow~=2.18.0
-keras
+tensorflow[and-cuda]~=2.18.0
 matplotlib~=3.9.2
 kaggle
 six

@@ -2,7 +2,6 @@ import argparse
 import getpass
 import sys
 
-import mlflow
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, text
@@ -14,6 +13,7 @@ from app.services.accounts import Accounts
 from app.services.errors import UserError
 from app.services.keys import ApiKeys
 from app.services.storage import ObjectStore
+from app.services.training import ModelCatalog
 from eeg.config import ROOT
 
 
@@ -38,6 +38,7 @@ class Cli:
         commands.add_parser("promote", help=f"register a run's model and mark it @{config.MODEL_ALIAS}").add_argument(
             "run_id"
         )
+        commands.add_parser("make-admin", help="let a user train and promote models").add_argument("email")
 
     def run(self, argv: list[str] | None = None) -> None:
         args = self.parser.parse_args(argv)
@@ -77,9 +78,13 @@ class Cli:
             Accounts(db).set_password(args.email, password)
 
     def promote(self, args) -> None:
-        version = mlflow.register_model(f"runs:/{args.run_id}/model", config.MODEL_NAME).version
-        mlflow.MlflowClient().set_registered_model_alias(config.MODEL_NAME, config.MODEL_ALIAS, version)
+        catalog = ModelCatalog()
+        version = catalog.promote(catalog.register(args.run_id))["version"]
         print(f"{config.MODEL_NAME} version {version} is now @{config.MODEL_ALIAS}")
+
+    def make_admin(self, args) -> None:
+        with session() as db:
+            Accounts(db).make_admin(args.email)
 
 
 if __name__ == "__main__":

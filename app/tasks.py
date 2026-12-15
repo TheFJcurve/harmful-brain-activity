@@ -7,6 +7,7 @@ from app.db import session, setup_logging
 from app.services.accounts import Accounts
 from app.services.processing import RecordingProcessor
 from app.services.recordings import Recordings
+from app.services.training import TrainingJobs, TrainingRunner
 from app.services.webhooks import WebhookOutbox
 
 setup_logging()
@@ -17,7 +18,10 @@ celery.conf.update(
     worker_prefetch_multiplier=1,
     worker_hijack_root_logger=False,
     task_send_sent_event=True,
-    task_routes={"app.tasks.deliver_webhooks": {"queue": "webhooks"}},
+    task_routes={
+        "app.tasks.deliver_webhooks": {"queue": "webhooks"},
+        "app.tasks.train_model": {"queue": "gpu"},
+    },
     beat_schedule={
         "deliver-webhooks": {"task": "app.tasks.deliver_webhooks", "schedule": 30},
         "requeue-stuck": {"task": "app.tasks.requeue_stuck", "schedule": 60},
@@ -45,6 +49,8 @@ def requeue_stuck() -> None:
     with session() as db:
         for recording_id in RecordingProcessor(db).requeue_stuck():
             process_recording.delay(str(recording_id))
+        for job_id in TrainingJobs(db).requeue_stuck():
+            train_model.delay(str(job_id))
 
 
 @celery.task
@@ -52,3 +58,9 @@ def purge_expired() -> None:
     with session() as db:
         Recordings(db).purge_expired()
         Accounts(db).purge_expired_sessions()
+
+
+@celery.task
+def train_model(job_id: str) -> None:
+    with session() as db:
+        TrainingRunner(db).run(UUID(job_id))

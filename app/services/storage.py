@@ -1,6 +1,7 @@
 import base64
 import functools
 import io
+import itertools
 import secrets
 import warnings
 from uuid import UUID
@@ -11,7 +12,24 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app import config
 from eeg.config import EEG_SAMPLE_RATE
-from eeg.features import ELECTRODES
+from eeg.features import CHAINS, ELECTRODES
+
+CHAIN_NAMES = {
+    "LL": "Left temporal",
+    "LP": "Left parasagittal",
+    "C": "Midline",
+    "RP": "Right parasagittal",
+    "RL": "Right temporal",
+}
+BIPOLAR_PAIRS = [(chain, a, b) for chain in CHAIN_NAMES for a, b in itertools.pairwise(CHAINS[chain])]
+BIPOLAR_FROM = [ELECTRODES.index(a) for _, a, _ in BIPOLAR_PAIRS]
+BIPOLAR_TO = [ELECTRODES.index(b) for _, _, b in BIPOLAR_PAIRS]
+BIPOLAR_LABELS = [f"{a}-{b}" for _, a, b in BIPOLAR_PAIRS]
+BIPOLAR_CHAINS = [
+    {"name": name, "channels": [f"{a}-{b}" for c, a, b in BIPOLAR_PAIRS if c == chain]}
+    for chain, name in CHAIN_NAMES.items()
+]
+REFERENTIAL_CHAINS = [{"name": "Electrodes", "channels": ELECTRODES}]
 
 
 class ObjectStore:
@@ -88,14 +106,17 @@ class SignalStore(EncryptedStore):
     def recently_viewed(self, recording_id: UUID) -> np.ndarray:
         return self.load(recording_id)
 
-    def view(self, recording_id: UUID, start_s: float, end_s: float, points: int) -> dict:
-        return self.downsample(self.recently_viewed(recording_id), start_s, end_s, points)
+    def view(self, recording_id: UUID, start_s: float, end_s: float, points: int, montage: str = "referential") -> dict:
+        return self.downsample(self.recently_viewed(recording_id), start_s, end_s, points, montage)
 
     @staticmethod
-    def downsample(signal: np.ndarray, start_s: float, end_s: float, points: int) -> dict:
+    def downsample(signal: np.ndarray, start_s: float, end_s: float, points: int, montage: str = "referential") -> dict:
         seconds = signal.shape[1] / EEG_SAMPLE_RATE
         first, last = (np.clip([start_s, end_s], 0, seconds) * EEG_SAMPLE_RATE).astype(int)
         x = signal[:, first:last]
+        bipolar = montage == "bipolar"
+        if bipolar:
+            x = x[BIPOLAR_FROM] - x[BIPOLAR_TO]
         step_s = 1 / EEG_SAMPLE_RATE
         bucket = -(-x.shape[1] // max(points // 2, 1))
         if bucket > 1:
@@ -108,7 +129,8 @@ class SignalStore(EncryptedStore):
         return {
             "start_s": first / EEG_SAMPLE_RATE,
             "step_s": step_s,
-            "channels": ELECTRODES,
+            "channels": BIPOLAR_LABELS if bipolar else ELECTRODES,
+            "chains": BIPOLAR_CHAINS if bipolar else REFERENTIAL_CHAINS,
             "data": data.tolist(),
         }
 

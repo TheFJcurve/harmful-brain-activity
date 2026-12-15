@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, LargeBinary, Text, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, LargeBinary, Text, false, func
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REAL
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -30,6 +30,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     email: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str | None]
+    is_admin: Mapped[bool] = mapped_column(server_default=false())
     created_at: Mapped[datetime] = created()
 
 
@@ -64,6 +65,7 @@ class Recording(Base):
     user_id: Mapped[int] = owner()
     status: Mapped[str] = mapped_column(server_default="queued")
     error: Mapped[str | None]
+    label: Mapped[str | None]
     duration_s: Mapped[float | None]
     model_version: Mapped[str | None]
     top_class: Mapped[str | None]
@@ -115,3 +117,17 @@ class WebhookDelivery(Base):
     next_attempt_at: Mapped[datetime] = created()
     last_error: Mapped[str | None]
     webhook: Mapped[Webhook] = relationship()
+
+
+class TrainingJob(Base):
+    __tablename__ = "training_jobs"
+    __table_args__ = (Index("training_jobs_created", "created_at"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    requested_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="SET NULL"))
+    model_type: Mapped[str]
+    status: Mapped[str] = mapped_column(server_default="queued")
+    mlflow_run_id: Mapped[str | None]
+    model_version: Mapped[str | None]
+    error: Mapped[str | None]
+    created_at: Mapped[datetime] = created()
+    updated_at: Mapped[datetime] = created()

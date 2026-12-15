@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 
 from app import config
 from app.models import ApiKey
-from app.services.base import Repository
+from app.services.base import FIRST_PAGE, Pagination, Repository
 from app.services.errors import NotFound, Rejected
 
 ACTIVE = (ApiKey.revoked_at.is_(None), ApiKey.expires_at > func.now())
@@ -43,8 +43,8 @@ class ApiKeys(Repository):
         self.db.flush()
         return api_key, f"{self.SCHEME}_{prefix}_{secret}"
 
-    def for_user(self, user_id: int) -> list[ApiKey]:
-        return self.db.scalars(select(ApiKey).where(ApiKey.user_id == user_id).order_by(ApiKey.created_at.desc())).all()
+    def for_user(self, user_id: int, pagination: Pagination = FIRST_PAGE) -> dict:
+        return self.page(select(ApiKey).where(ApiKey.user_id == user_id).order_by(ApiKey.created_at.desc()), pagination)
 
     def revoke(self, prefix: str, user_id: int | None = None) -> None:
         query = select(ApiKey).where(ApiKey.prefix == prefix, ApiKey.revoked_at.is_(None))

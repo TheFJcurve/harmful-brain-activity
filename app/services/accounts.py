@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app import config
 from app.models import LoginSession, Recording, User
 from app.services.base import Repository
-from app.services.errors import Forbidden, Rejected
+from app.services.errors import Forbidden, NotFound, Rejected
 from app.services.recordings import Recordings
 
 
@@ -38,6 +38,15 @@ class Accounts(Repository):
             insert(User).values(email=email).on_conflict_do_update(index_elements=[User.email], set_={"email": email})
         )
         return self.db.scalar(upsert.returning(User.id))
+
+    def make_admin(self, email: str) -> None:
+        user = self.db.scalar(select(User).where(User.email == self.normalize(email)))
+        if user is None:
+            raise NotFound(f"no user with email {email}")
+        user.is_admin = True
+
+    def is_admin(self, user_id: int) -> bool:
+        return bool(self.db.scalar(select(User.is_admin).where(User.id == user_id)))
 
     def store_password(self, user_id: int, password: str) -> None:
         if len(password) < config.MIN_PASSWORD_LENGTH:
@@ -83,6 +92,7 @@ class Accounts(Repository):
             "email": user.email,
             "created_at": user.created_at,
             "sessions": sessions,
+            "is_admin": user.is_admin,
         }
 
     def logout(self, token: str) -> None:

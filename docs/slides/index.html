@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EEG harmful brain activity review: problem, design and code</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;600;800&family=Atkinson+Hyperlegible+Mono:wght@400;500;700&display=swap">
+<style>
+:root {
+  --stage-bg: #1c2a39;
+  --slide-bg: #eef3f1;
+  --paper-light: #f7faf9;
+  --grid: #d3e0db;
+  --grid-faint: rgba(211, 224, 219, 0.55);
+  --ink: #1c2a39;
+  --muted: #5a6a77;
+  --cobalt: #2446c8;
+  --alarm: #b3261e;
+  --seizure: #c8261e;
+  --lpd: #e07b00;
+  --gpd: #8e44ad;
+  --lrda: #1f6fb4;
+  --grda: #10958f;
+  --other: #a3adb4;
+  --sans: "Atkinson Hyperlegible Next", sans-serif;
+  --mono: "Atkinson Hyperlegible Mono", monospace;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+* { box-sizing: border-box; }
+
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: var(--stage-bg); }
+.deck-viewport { position: fixed; inset: 0; overflow: hidden; background: var(--stage-bg); }
+.deck-stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; overflow: hidden; transform-origin: 0 0; background: var(--slide-bg); counter-reset: slide; }
+.slide { position: absolute; inset: 0; width: 1920px; height: 1080px; overflow: hidden; display: block; visibility: hidden; opacity: 0; pointer-events: none; background: var(--slide-bg); counter-increment: slide; }
+.slide.active, .slide.visible { visibility: visible; opacity: 1; pointer-events: auto; z-index: 1; }
+img, video, canvas, svg { max-width: 100%; max-height: 100%; }
+.deck-controls { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 1000; }
+
+@media print {
+  html, body { width: 1920px; height: auto; overflow: visible; background: #fff; }
+  .deck-viewport { position: static; overflow: visible; background: #fff; }
+  .deck-stage { position: static; width: auto; height: auto; transform: none !important; background: none; }
+  .slide { position: relative; display: block !important; visibility: visible !important; opacity: 1 !important; pointer-events: auto !important; width: 1920px; height: 1080px; break-after: page; page-break-after: always; }
+  .slide:last-child { break-after: auto; page-break-after: auto; }
+  .deck-controls, .progress, .edit-hotzone, .edit-toggle { display: none !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.2s !important; }
+}
+
+.slide {
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 28px;
+  line-height: 1.42;
+  padding: 96px 120px 120px;
+  background-image:
+    linear-gradient(var(--grid) 2px, transparent 2px),
+    linear-gradient(90deg, var(--grid) 2px, transparent 2px),
+    linear-gradient(var(--grid-faint) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-faint) 1px, transparent 1px);
+  background-size: 200px 200px, 200px 200px, 40px 40px, 40px 40px;
+}
+
+.slide::after {
+  content: counter(slide, decimal-leading-zero);
+  position: absolute;
+  right: 120px;
+  bottom: 48px;
+  font: 500 22px var(--mono);
+  color: var(--muted);
+}
+
+.slide::before {
+  content: "EEG harmful brain activity review";
+  position: absolute;
+  left: 120px;
+  bottom: 48px;
+  font: 500 22px var(--mono);
+  color: var(--muted);
+}
+
+.title-slide::before, .title-slide::after { content: none; }
+
+.kicker { font: 500 24px var(--mono); color: var(--muted); margin: 0 0 18px; }
+.kicker b { color: var(--alarm); font-weight: 700; }
+h1, h2, h3 { margin: 0; font-weight: 800; letter-spacing: -1px; }
+h2 { font-size: 68px; line-height: 1.04; max-width: 1560px; }
+h3 { font-size: 34px; line-height: 1.15; letter-spacing: -0.3px; margin-bottom: 12px; }
+p { margin: 0; }
+.lede { font-size: 32px; color: var(--muted); max-width: 1400px; margin-top: 22px; }
+.muted { color: var(--muted); }
+.small { font-size: 23px; }
+.mono { font-family: var(--mono); }
+code { font-family: var(--mono); font-size: 0.86em; background: rgba(36, 70, 200, 0.08); color: var(--cobalt); padding: 1px 7px; border-radius: 5px; }
+strong { font-weight: 800; }
+
+.body { position: absolute; left: 120px; right: 120px; top: 330px; }
+.body.tall { top: 270px; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 34px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 28px; }
+.grid-6 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px 30px; }
+
+.card { background: var(--paper-light); border: 2px solid var(--grid); border-radius: 10px; padding: 28px 32px; }
+.card p + p { margin-top: 10px; }
+.card.accent { border-color: var(--cobalt); }
+.card.alarm { border-color: var(--alarm); }
+.card ul { margin: 8px 0 0; padding-left: 28px; }
+.card li + li { margin-top: 8px; }
+
+ul.points { margin: 0; padding-left: 32px; }
+ul.points li + li { margin-top: 14px; }
+
+.class-card { background: var(--paper-light); border: 2px solid var(--grid); border-left: 14px solid var(--c); border-radius: 10px; padding: 22px 28px; }
+.class-card h3 { color: var(--c); margin-bottom: 6px; }
+.class-card p { font-size: 24px; color: var(--muted); }
+
+.stat { font: 800 104px/1 var(--sans); letter-spacing: -3px; }
+.stat small { font-size: 40px; letter-spacing: 0; }
+.stat-label { font-size: 25px; color: var(--muted); margin-top: 10px; }
+
+.flow { display: flex; align-items: stretch; gap: 0; }
+.flow .step { flex: 1; background: var(--paper-light); border: 2px solid var(--grid); border-radius: 10px; padding: 24px 26px; position: relative; }
+.flow .step + .step { margin-left: 56px; }
+.flow .step + .step::before { content: ""; position: absolute; left: -46px; top: 50%; width: 30px; height: 3px; background: var(--ink); }
+.flow .step + .step::after { content: ""; position: absolute; left: -20px; top: calc(50% - 8px); border: 9px solid transparent; border-left: 12px solid var(--ink); border-right: 0; }
+.flow .step h3 { font-size: 28px; }
+.flow .step p { font-size: 23px; color: var(--muted); }
+.flow .step .mono { font-size: 21px; color: var(--cobalt); }
+
+table.sheet { width: 100%; border-collapse: collapse; font-size: 24px; }
+table.sheet th { text-align: left; font: 700 21px var(--mono); color: var(--muted); padding: 0 18px 12px 0; border-bottom: 3px solid var(--ink); }
+table.sheet td { padding: 14px 18px 14px 0; border-bottom: 2px solid var(--grid); vertical-align: top; }
+table.sheet td:first-child { font-weight: 800; white-space: nowrap; }
+
+pre.code { margin: 0; font: 400 21px/1.5 var(--mono); background: var(--paper-light); border: 2px solid var(--grid); border-radius: 10px; padding: 24px 28px; white-space: pre; color: var(--ink); }
+pre.code .k { color: var(--cobalt); font-weight: 700; }
+pre.code .s { color: var(--grda); }
+pre.code .d { color: var(--muted); }
+
+.bars { display: grid; gap: 22px; }
+.bar-row { display: grid; grid-template-columns: 430px 1fr 120px; align-items: center; gap: 24px; font-size: 26px; }
+.bar-track { height: 46px; background: var(--paper-light); border: 2px solid var(--grid); border-radius: 6px; overflow: hidden; }
+.bar-fill { height: 100%; width: var(--w); background: var(--c, var(--ink)); transform-origin: left; transform: scaleX(0); transition: transform 1.2s var(--ease) 0.3s; }
+.slide.visible .bar-fill { transform: scaleX(1); }
+.bar-row .value { font: 700 28px var(--mono); }
+
+.tree { font: 400 24px/1.55 var(--mono); white-space: pre; margin: 0; }
+.tree b { color: var(--cobalt); }
+.tree i { font-style: normal; color: var(--muted); }
+
+.shot { border: 2px solid var(--grid); border-radius: 10px; box-shadow: 0 18px 50px rgba(28, 42, 57, 0.14); display: block; }
+
+.pill { display: inline-block; font: 500 21px var(--mono); padding: 4px 14px; border-radius: 999px; border: 2px solid var(--grid); background: var(--paper-light); margin: 0 8px 10px 0; }
+
+.arch { position: absolute; left: 0; top: 0; width: 1680px; height: 700px; }
+.arch .node { position: absolute; width: 260px; height: 96px; background: var(--paper-light); border: 2px solid var(--ink); border-radius: 10px; padding: 14px 18px; }
+.arch .node b { display: block; font-size: 25px; line-height: 1.2; }
+.arch .node span { display: block; font: 400 19px var(--mono); color: var(--muted); margin-top: 4px; }
+.arch .node.external { border-style: dashed; border-color: var(--muted); }
+.arch .node.store { border-color: var(--cobalt); }
+.arch .node.edge { border-color: var(--alarm); }
+.arch .zone { position: absolute; border: 2px dashed var(--alarm); border-radius: 14px; }
+.arch .zone em { position: absolute; top: -17px; left: 20px; background: var(--slide-bg); padding: 0 10px; font: 700 20px var(--mono); font-style: normal; color: var(--alarm); }
+.arch svg { position: absolute; inset: 0; width: 1680px; height: 700px; overflow: visible; }
+.arch path { fill: none; stroke: var(--ink); stroke-width: 3; marker-end: url(#arrow); }
+.arch path.async { stroke-dasharray: 10 8; stroke: var(--cobalt); }
+.arch path.secure { stroke: var(--alarm); }
+.arch text { font: 500 18px var(--mono); fill: var(--muted); }
+
+.reveal { opacity: 0; transform: translateY(24px); transition: opacity 0.7s var(--ease), transform 0.7s var(--ease); }
+.slide.visible .reveal { opacity: 1; transform: none; }
+.slide.visible .reveal:nth-child(2) { transition-delay: 0.08s; }
+.slide.visible .reveal:nth-child(3) { transition-delay: 0.16s; }
+.slide.visible .reveal:nth-child(4) { transition-delay: 0.24s; }
+.slide.visible .reveal:nth-child(5) { transition-delay: 0.32s; }
+.slide.visible .reveal:nth-child(6) { transition-delay: 0.4s; }
+
+.title-slide h1 { position: absolute; left: 120px; top: 170px; width: 1500px; font-size: 132px; line-height: 0.98; letter-spacing: -3px; }
+.title-slide h1 span { color: var(--alarm); }
+.title-slide .lede { position: absolute; left: 124px; top: 460px; width: 1040px; margin: 0; }
+.title-slide .top, .title-slide .foot { position: absolute; left: 120px; right: 120px; display: flex; justify-content: space-between; font: 500 24px var(--mono); color: var(--muted); }
+.title-slide .top { top: 80px; }
+.title-slide .foot { bottom: 80px; }
+.title-slide svg.eeg { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; overflow: visible; pointer-events: none; }
+.title-slide .trace { fill: none; stroke: var(--ink); stroke-width: 2.4; stroke-dasharray: 4000; stroke-dashoffset: 4000; }
+.title-slide.visible .trace { animation: draw 2.6s ease-out forwards; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+.title-slide .flag { position: absolute; left: 1110px; top: 560px; width: 300px; height: 210px; border: 3px solid var(--alarm); border-radius: 6px; opacity: 0; transition: opacity 0.6s 2.2s; }
+.title-slide .flag b { position: absolute; top: -44px; left: -3px; background: var(--alarm); color: #fff; font: 600 22px var(--mono); padding: 6px 14px; border-radius: 6px 6px 0 0; }
+.title-slide.visible .flag { opacity: 1; }
+.ribbon { display: flex; height: 44px; border-radius: 4px; overflow: hidden; }
+.title-slide .ribbon { position: absolute; left: 120px; right: 120px; bottom: 150px; transform: scaleX(0); transform-origin: left; transition: transform 1.4s 0.6s var(--ease); }
+.title-slide.visible .ribbon { transform: scaleX(1); }
+
+.section-slide h2 { position: absolute; left: 120px; top: 380px; font-size: 120px; letter-spacing: -3px; }
+.section-slide .index { position: absolute; left: 124px; top: 300px; font: 700 40px var(--mono); color: var(--alarm); }
+.section-slide .lede { position: absolute; left: 124px; top: 540px; width: 1200px; }
+
+.progress { position: fixed; left: 0; bottom: 0; height: 5px; background: var(--alarm); z-index: 1001; transition: width 0.4s var(--ease); }
+.edit-hotzone { position: fixed; top: 0; left: 0; width: 80px; height: 80px; z-index: 10000; cursor: pointer; }
+.edit-toggle { position: fixed; top: 18px; left: 18px; z-index: 10001; font: 600 16px var(--mono); padding: 8px 14px; border-radius: 8px; border: 2px solid var(--grid); background: var(--paper-light); color: var(--ink); opacity: 0; pointer-events: none; transition: opacity 0.3s; cursor: pointer; }
+.edit-toggle.show, .edit-toggle.active { opacity: 1; pointer-events: auto; }
+.edit-toggle.active { background: var(--alarm); color: #fff; border-color: var(--alarm); }
+body.editing [contenteditable="true"] { outline: 2px dashed rgba(36, 70, 200, 0.35); outline-offset: 4px; }
+</style>
+</head>
+<body>
+<div class="deck-viewport">
+<main class="deck-stage" id="deckStage">
+
+<section class="slide title-slide" aria-label="Title">
+  <div class="top"><span>EEG review</span><span>Updated 14 December 2026</span></div>
+  <h1>Finding <span>seizures</span> in<br>expert-labelled EEG</h1>
+  <p class="lede">The problem, the model, the system around it, and a walkthrough of the code that runs it.</p>
+  <svg class="eeg" viewBox="0 0 1920 1080" aria-hidden="true">
+    <path class="trace" d="M0,566 C80,550 120,580 200,562 S330,548 410,568 S560,580 640,560 S790,548 870,566 S1020,578 1100,560 L1130,540 L1145,505 L1160,590 L1175,560 L1210,548 L1225,500 L1240,592 L1255,560 L1290,546 L1305,498 L1320,590 L1335,562 L1400,566 S1550,550 1630,568 S1780,578 1920,560"/>
+    <path class="trace" style="animation-delay:0.15s" d="M0,628 C90,612 150,640 230,624 S380,610 460,630 S610,642 690,622 S840,610 920,628 S1060,640 1110,622 L1140,604 L1155,560 L1170,656 L1185,624 L1220,610 L1235,556 L1250,658 L1265,624 L1300,608 L1315,552 L1330,656 L1345,626 L1420,628 S1570,612 1650,630 S1800,640 1920,622"/>
+    <path class="trace" style="animation-delay:0.3s" d="M0,690 C70,676 140,700 220,686 S370,672 450,692 S600,702 680,684 S830,672 910,690 S1060,702 1140,684 S1290,672 1370,690 S1520,702 1600,686 S1750,674 1920,690"/>
+    <path class="trace" style="animation-delay:0.45s" d="M0,752 C100,738 160,764 240,748 S390,734 470,754 S620,766 700,746 S850,734 930,752 S1080,764 1160,746 S1310,734 1390,752 S1540,764 1620,748 S1770,736 1920,752"/>
+  </svg>
+  <div class="flag"><b>seizure 80%</b></div>
+  <div class="ribbon" aria-hidden="true">
+    <span style="background:var(--other);flex:30"></span><span style="background:var(--lrda);flex:8"></span><span style="background:var(--seizure);flex:18"></span><span style="background:var(--lpd);flex:6"></span><span style="background:var(--other);flex:24"></span><span style="background:var(--grda);flex:9"></span><span style="background:var(--gpd);flex:5"></span>
+  </div>
+  <div class="foot"><span>Internal review</span><span>github.com/TheFJcurve/harmful-brain-activity</span></div>
+</section>
+
+<section class="slide" aria-label="What this deck covers">
+  <p class="kicker">Contents</p>
+  <h2>Four parts, read in order or jump to the one you need</h2>
+  <div class="body grid-4">
+    <div class="card reveal"><p class="mono muted">Part 1</p><h3>Problem</h3><p>Why EEG review is hard, what the six patterns are, and why the labels are a vote, not a fact.</p></div>
+    <div class="card reveal"><p class="mono muted">Part 2</p><h3>Solution</h3><p>Band-power features, a soft-label LightGBM model, a leak-free split, and the results.</p></div>
+    <div class="card reveal"><p class="mono muted">Part 3</p><h3>Architecture</h3><p>The services, the networks, the data model, and the decisions behind each.</p></div>
+    <div class="card reveal"><p class="mono muted">Part 4</p><h3>Walkthrough</h3><p>The code, layer by layer: request, service, ORM, worker, webhook, viewer, tests.</p></div>
+  </div>
+</section>
+
+<section class="slide section-slide" aria-label="Part 1: Problem">
+  <p class="index">Part 1</p>
+  <h2>The problem</h2>
+  <p class="lede">Continuous EEG is long, noisy and reviewed by hand. Experts often disagree about what they see.</p>
+</section>
+
+<section class="slide" aria-label="Six patterns">
+  <p class="kicker">Problem</p>
+  <h2>Six patterns a reviewer must tell apart</h2>
+  <p class="lede">Each 50 s window is labelled for its central 10 s. Five patterns are harmful or potentially harmful. "Other" covers everything else.</p>
+  <div class="body grid-6" style="top:380px">
+    <div class="class-card reveal" style="--c:var(--seizure)"><h3>Seizure</h3><p>Evolving rhythmic activity. The pattern that most needs fast action.</p></div>
+    <div class="class-card reveal" style="--c:var(--lpd)"><h3>LPD</h3><p>Lateralized periodic discharges: repeating sharp waves over one side.</p></div>
+    <div class="class-card reveal" style="--c:var(--gpd)"><h3>GPD</h3><p>Generalized periodic discharges across both hemispheres.</p></div>
+    <div class="class-card reveal" style="--c:var(--lrda)"><h3>LRDA</h3><p>Lateralized rhythmic delta activity: slow rhythmic waves on one side.</p></div>
+    <div class="class-card reveal" style="--c:var(--grda)"><h3>GRDA</h3><p>Generalized rhythmic delta activity.</p></div>
+    <div class="class-card reveal" style="--c:var(--other)"><h3>Other</h3><p>None of the above. The largest share of real recordings.</p></div>
+  </div>
+</section>
+
+<section class="slide" aria-label="The data">
+  <p class="kicker">Problem</p>
+  <h2>The labels are a vote, and the voters disagree</h2>
+  <p class="lede">Kaggle's HMS dataset gives every window a count of expert votes per class. Fewer than half are unanimous.</p>
+  <div class="body grid-4" style="top:400px">
+    <div class="reveal"><div class="stat">106,800</div><p class="stat-label">labelled 50 s windows</p></div>
+    <div class="reveal"><div class="stat">17,089</div><p class="stat-label">EEG recordings, 19 electrodes at 200 Hz</p></div>
+    <div class="reveal"><div class="stat">1,950</div><p class="stat-label">patients</p></div>
+    <div class="reveal"><div class="stat">48<small>%</small></div><p class="stat-label">of windows have unanimous votes; 1 to 28 voters each</p></div>
+  </div>
+  <div class="body" style="top:700px">
+    <div class="card accent reveal"><p><strong>So the target is a distribution, not a label.</strong> The model predicts six probabilities per window, and it is scored with the KL divergence between the experts' vote shares and the prediction. That is the competition metric, and lower is better.</p></div>
+  </div>
+</section>
+
+<section class="slide" aria-label="What a useful tool needs">
+  <p class="kicker">Problem</p>
+  <h2>What a useful tool has to do</h2>
+  <div class="body tall grid-3">
+    <div class="card reveal"><h3>Predict honestly</h3><p>Match the spread of expert opinion, and be measured on patients it has never seen.</p></div>
+    <div class="card reveal"><h3>Take whole recordings</h3><p>Accept real files (Kaggle Parquet or EDF), hours long, and score every 10 s without blocking the uploader.</p></div>
+    <div class="card reveal"><h3>Show its working</h3><p>Put each prediction beside the raw traces, so a reviewer can check it rather than trust it.</p></div>
+    <div class="card reveal"><h3>Tell other systems</h3><p>Notify clients when a recording is done or fails, with a signature they can verify.</p></div>
+    <div class="card reveal"><h3>Protect medical data</h3><p>Encrypt signals at rest, scope every read to its owner, and delete on a retention schedule.</p></div>
+    <div class="card reveal"><h3>Stay up</h3><p>Survive worker crashes and restarts without losing jobs or notifications.</p></div>
+  </div>
+</section>
+
+<section class="slide section-slide" aria-label="Part 2: Solution">
+  <p class="index">Part 2</p>
+  <h2>The solution</h2>
+  <p class="lede">A feature-based model trained on vote distributions, wrapped in a service that scores uploads and a viewer that shows the evidence.</p>
+</section>
+
+<section class="slide" aria-label="Signal to features">
+  <p class="kicker">Solution / <code>eeg/features.py</code></p>
+  <h2>From raw electrodes to 534 numbers per window</h2>
+  <p class="lede">One implementation, used by both training and the service, so the model always sees features computed the same way.</p>
+  <div class="body flow" style="top:420px; height:330px">
+    <div class="step reveal"><h3>Montage</h3><p>19 electrodes become the 18 bipolar "double banana" chains.</p><p class="mono">clean()</p></div>
+    <div class="step reveal"><h3>Filter once</h3><p>0.5–50 Hz band-pass and a 60 Hz notch over the whole recording.</p><p class="mono">clean()</p></div>
+    <div class="step reveal"><h3>Window</h3><p>50 s windows, every 10 s when serving.</p><p class="mono">recording_features()</p></div>
+    <div class="step reveal"><h3>Describe</h3><p>Band powers δ θ α β γ, left/right asymmetry, ratios, coherence, plus the central 10 s.</p><p class="mono">window_features()</p></div>
+  </div>
+  <div class="body" style="top:800px">
+    <p class="small muted reveal">Any change to the numbers bumps <code>FEATURE_VERSION</code>. The service refuses a model trained on a different version.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Learning soft labels">
+  <p class="kicker">Solution / <code>eeg/train.py</code></p>
+  <h2>Teaching a hard-label model to predict a vote</h2>
+  <div class="body tall grid-2">
+    <div class="reveal">
+      <h3>Expand each window by its votes</h3>
+      <p>A window with votes 3 seizure, 1 LPD becomes two training rows, one per voted class, weighted 0.75 and 0.25. LightGBM's multiclass log loss on these rows equals cross-entropy against the vote distribution.</p>
+      <pre class="code" style="margin-top:28px"><span class="d">window 42: seizure 3, lpd 1</span>
+<span class="k">→</span> row(label=seizure, weight=0.75)
+<span class="k">→</span> row(label=lpd,     weight=0.25)</pre>
+    </div>
+    <div class="reveal">
+      <h3>Trust confident windows more</h3>
+      <p>Windows with many voters who agree carry more signal. Each window's weight is</p>
+      <pre class="code" style="margin:22px 0">e<sup>sharpness × min(votes, 20)/20 × agreement</sup></pre>
+      <p>normalised to a mean of 1, on both the training and the early-stopping sets. <code>--sharpness 0</code> turns it off for ablations.</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Honest evaluation">
+  <p class="kicker">Solution / <code>eeg/dataset.py</code></p>
+  <h2>A split that can't leak a patient</h2>
+  <p class="lede">Windows from the same patient look alike. Splitting by window would let the model memorise people, so the split is by patient.</p>
+  <div class="body grid-3" style="top:440px">
+    <div class="card reveal"><div class="stat">1,366</div><p class="stat-label">train patients (70%)</p></div>
+    <div class="card reveal"><div class="stat">291</div><p class="stat-label">validation patients (15%): early stopping and model choice</p></div>
+    <div class="card alarm reveal"><div class="stat">293</div><p class="stat-label">test patients (15%): read once, by one command that refuses a second run</p></div>
+  </div>
+  <div class="body" style="top:780px">
+    <p class="small muted reveal">Stratified by each patient's majority class. <code>splits.csv</code> is committed and never regenerated, so every run compares against the same patients.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Results">
+  <p class="kicker">Solution / results</p>
+  <h2>30% lower KL divergence than guessing the class mix</h2>
+  <p class="lede">Validation set, production model version 1. Lower is better. The test set has not been opened yet.</p>
+  <div class="body bars" style="top:430px">
+    <div class="bar-row reveal"><span>Uniform guess</span><div class="bar-track"><div class="bar-fill" style="--w:100%;--c:var(--other)"></div></div><span class="value">1.398</span></div>
+    <div class="bar-row reveal"><span>Always the class prior</span><div class="bar-track"><div class="bar-fill" style="--w:98.8%;--c:var(--other)"></div></div><span class="value">1.382</span></div>
+    <div class="bar-row reveal"><span><strong>LightGBM, all windows</strong></span><div class="bar-track"><div class="bar-fill" style="--w:69.2%;--c:var(--cobalt)"></div></div><span class="value">0.968</span></div>
+    <div class="bar-row reveal"><span><strong>LightGBM, 10+ votes</strong></span><div class="bar-track"><div class="bar-fill" style="--w:53%;--c:var(--grda)"></div></div><span class="value">0.741</span></div>
+  </div>
+  <div class="body" style="top:820px">
+    <p class="small muted reveal">On six held-out example recordings, the top class matched the experts for seizure, GPD, GRDA and other, and missed LPD and LRDA, which it called "other". Those two classes are the next target.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="The product">
+  <p class="kicker">Solution / the product</p>
+  <h2>What a user actually gets</h2>
+  <div class="body tall grid-3">
+    <div class="card reveal"><h3>Upload</h3><p>Drop a Parquet or EDF file in the viewer, or <code>POST /v1/recordings</code> with an API key. The answer comes back in milliseconds: <code>202 queued</code>.</p></div>
+    <div class="card reveal"><h3>Results</h3><p>A probability for each class, for every 50 s window at a 10 s stride. The list shows each recording's strongest finding. A signed webhook fires on completion or failure.</p></div>
+    <div class="card reveal"><h3>Review</h3><p>18 double-banana traces grouped by chain, a band where the model finds something, a probability timeline to jump around, light and dark themes, and a phone layout.</p></div>
+  </div>
+  <div class="body" style="top:700px">
+    <div class="card accent reveal"><p><strong>Accounts:</strong> email and password logins for people, expiring API keys for machines, webhooks per user, password change, sign out other sessions, delete account and all data.</p></div>
+  </div>
+</section>
+
+<section class="slide section-slide" aria-label="Part 3: Architecture">
+  <p class="index">Part 3</p>
+  <h2>The architecture</h2>
+  <p class="lede">One Docker Compose stack on one machine, split by trust: only the parts that need a network get one.</p>
+</section>
+
+<section class="slide" aria-label="System architecture">
+  <p class="kicker">Architecture</p>
+  <h2>Request in, work in the background, result out</h2>
+  <div class="body" style="top:260px; height:720px">
+    <div class="arch">
+      <div class="zone" style="left:770px; top:80px; width:1000px; height:500px"><em>eeg_internal: no internet</em></div>
+      <div class="node" style="left:20px; top:100px"><b>Viewer</b><span>React + uPlot</span></div>
+      <div class="node external" style="left:20px; top:300px"><b>API clients</b><span>X-API-Key</span></div>
+      <div class="node edge" style="left:400px; top:200px"><b>Nginx Proxy Mgr</b><span>TLS termination</span></div>
+      <div class="node" style="left:800px; top:200px"><b>FastAPI</b><span>auth, parse</span></div>
+      <div class="node store" style="left:1120px; top:200px"><b>Redis</b><span>Celery broker</span></div>
+      <div class="node" style="left:1470px; top:110px"><b>Celery worker</b><span>featurize, score</span></div>
+      <div class="node" style="left:1470px; top:300px"><b>Webhooks worker</b><span>only egress</span></div>
+      <div class="node store" style="left:800px; top:440px"><b>Postgres</b><span>SQLAlchemy models</span></div>
+      <div class="node store" style="left:1120px; top:440px"><b>SeaweedFS (S3)</b><span>AES-GCM signals</span></div>
+      <div class="node external" style="left:1470px; top:610px"><b>Webhook receiver</b><span>public HTTPS</span></div>
+      <svg viewBox="0 0 1680 700" aria-hidden="true">
+        <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:context-stroke;stroke:none"/></marker></defs>
+        <path d="M280,148 L340,148 L340,236 L398,236"/>
+        <path d="M280,348 L340,348 L340,264 L398,264"/>
+        <path d="M660,248 L798,248"/>
+        <path d="M1060,248 L1118,248"/>
+        <path class="async" d="M1380,236 L1425,236 L1425,158 L1468,158"/>
+        <path class="async" d="M1380,262 L1425,262 L1425,348 L1468,348"/>
+        <path d="M930,296 L930,438"/>
+        <path class="secure" d="M1030,296 L1030,370 L1250,370 L1250,438"/>
+        <path class="secure" d="M1600,396 L1600,608"/>
+        <text x="284" y="136">HTTPS</text>
+        <text x="680" y="236">eeg_proxy</text>
+        <text x="918" y="380" text-anchor="end">ORM, one session</text>
+        <text x="1060" y="360">encrypted put</text>
+        <text x="1586" y="510" text-anchor="end">HMAC-signed POST</text>
+        <text x="1470" y="96">model from MLflow</text>
+      </svg>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Networks and trust">
+  <p class="kicker">Architecture / <code>compose.yml</code></p>
+  <h2>Every container gets only the network it needs</h2>
+  <div class="body tall">
+    <table class="sheet reveal">
+      <thead><tr><th>Network</th><th>Who is on it</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>eeg_internal</td><td>API, workers, beat, Postgres, Redis, SeaweedFS, MLflow</td><td><code>internal: true</code>: no route to the internet, so a compromised worker can't exfiltrate.</td></tr>
+        <tr><td>eeg_proxy</td><td>API, MLflow, Nginx Proxy Manager</td><td>The only way in from outside. No container publishes a host port.</td></tr>
+        <tr><td>eeg_monitoring</td><td>API, Celery exporter, Prometheus</td><td>Metrics scraping without exposing anything else.</td></tr>
+        <tr><td>eeg_egress</td><td>Webhooks worker only</td><td>Sends webhooks. Holds no <code>DATA_KEY</code> and no <code>API_KEY_PEPPER</code>, and never reads recordings.</td></tr>
+      </tbody>
+    </table>
+    <p class="small muted reveal" style="margin-top:28px">App containers run read-only with every Linux capability dropped. <code>compose.dev.yml</code> is the only place that allows private webhook targets, for local testing.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Key decisions">
+  <p class="kicker">Architecture / decisions</p>
+  <h2>Decisions and what they cost</h2>
+  <div class="body tall">
+    <table class="sheet reveal">
+      <thead><tr><th>Decision</th><th>Why</th><th>Trade-off</th></tr></thead>
+      <tbody>
+        <tr><td>Celery on Redis</td><td>Standard, retries and scheduling built in, two queues split by trust.</td><td>Another moving part; job state still lives in Postgres.</td></tr>
+        <tr><td>Decrypt on demand</td><td>One encrypted copy of each signal; <code>/signal</code> decrypts and downsamples.</td><td>A 4 h file costs a full load on a cache miss; no Timescale tables.</td></tr>
+        <tr><td>Transactional outbox</td><td>Webhook rows commit with the result, so none are lost on a crash.</td><td>Delivery is polled every 30 s, not instant.</td></tr>
+        <tr><td>MLflow registry</td><td>Models are promoted by alias; the worker always loads <code>@production</code>.</td><td>An MLflow outage leaves recordings queued until it returns.</td></tr>
+        <tr><td>SeaweedFS for S3</td><td>The MinIO image is no longer published.</td><td>Less familiar operationally.</td></tr>
+        <tr><td>SQLAlchemy ORM</td><td>No SQL strings in app code; <code>alembic check</code> proves models match the schema.</td><td>Postgres features need the dialect's ORM forms.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="slide" aria-label="Data model">
+  <p class="kicker">Architecture / <code>app/models.py</code></p>
+  <h2>Eight tables, all owned by a user</h2>
+  <div class="body tall grid-4">
+    <div class="card reveal"><h3>users</h3><p class="small">email, argon2id <code>password_hash</code>, created_at</p></div>
+    <div class="card reveal"><h3>api_keys</h3><p class="small">prefix, peppered <code>secret_hmac</code>, expires, revoked, last used</p></div>
+    <div class="card reveal"><h3>sessions</h3><p class="small">SHA-256 of the cookie token, expiry</p></div>
+    <div class="card reveal"><h3>webhooks</h3><p class="small">url, secret, subscribed events</p></div>
+    <div class="card accent reveal"><h3>recordings</h3><p class="small">label, status, error, duration, model version, strongest finding</p></div>
+    <div class="card reveal"><h3>features</h3><p class="small">534 values per window, keyed by feature version</p></div>
+    <div class="card reveal"><h3>predictions</h3><p class="small">6 probabilities per window, keyed by model version</p></div>
+    <div class="card reveal"><h3>webhook_deliveries</h3><p class="small">payload, status, attempts, next attempt</p></div>
+  </div>
+  <div class="body" style="top:800px">
+    <p class="small muted reveal">Every child row cascades from <code>users</code>, so deleting an account deletes everything. Signals are not in Postgres: they are encrypted objects in S3, keyed by recording id.</p>
+  </div>
+</section>
+
+<section class="slide section-slide" aria-label="Part 4: Walkthrough">
+  <p class="index">Part 4</p>
+  <h2>Code walkthrough</h2>
+  <p class="lede">Where things live, and what happens to a request at each layer.</p>
+</section>
+
+<section class="slide" aria-label="Repository map">
+  <p class="kicker">Walkthrough / repository</p>
+  <h2>Where things live</h2>
+  <div class="body tall grid-2">
+    <pre class="tree reveal"><b>eeg/</b>            <i>model code, no web</i>
+  features.py    <i>the one feature implementation</i>
+  dataset.py     <i>splits, feature build, loading</i>
+  train.py       <i>LightGBM, KL metric, MLflow</i>
+<b>app/</b>            <i>the service</i>
+  api.py         <i>FastAPI routes, auth, middleware</i>
+  schemas.py     <i>Pydantic response models</i>
+  models.py      <i>SQLAlchemy ORM models</i>
+  ingest.py      <i>Parquet and EDF parsing</i>
+  tasks.py       <i>Celery tasks</i>
+  cli.py         <i>init, keys, passwords, promote</i>
+  <b>services/</b>      <i>all behaviour lives here</i></pre>
+    <pre class="tree reveal"><b>web/src/</b>        <i>React + uPlot viewer</i>
+  App.tsx        <i>login, recordings list, upload</i>
+  Viewer.tsx     <i>traces, ribbon, paging</i>
+  Account.tsx    <i>profile, keys, webhooks</i>
+  api.ts         <i>ApiClient and types</i>
+<b>migrations/</b>     <i>Alembic, one file per change</i>
+<b>tests/</b>          <i>47 unit + 6 end-to-end</i>
+<b>docs/</b>           <i>ADR and this deck</i>
+compose.yml      <i>the whole stack</i>
+Dockerfile       <i>web build + Python image</i></pre>
+  </div>
+</section>
+
+<section class="slide" aria-label="Request lifecycle">
+  <p class="kicker">Walkthrough / request lifecycle</p>
+  <h2>One request, layer by layer</h2>
+  <p class="lede">Creating an API key: <code>POST /v1/keys</code>. Each arrow is a change of type.</p>
+  <div class="body flow" style="top:420px; height:360px">
+    <div class="step reveal"><h3>Middleware</h3><p>Cookie writes need the viewer's Origin. Adds CSP and security headers.</p><p class="mono">JSON → KeyIn</p></div>
+    <div class="step reveal"><h3>Dependencies</h3><p>One Session per request. Cookie or key becomes a user. Rate limits.</p><p class="mono">cookie → ViewerSession</p></div>
+    <div class="step reveal"><h3>Repository</h3><p>Checks the key cap, hashes the secret, builds the row.</p><p class="mono">ApiKeys.create()</p></div>
+    <div class="step reveal"><h3>ORM</h3><p>Flush returns server defaults; commit before the response.</p><p class="mono">ApiKey → INSERT</p></div>
+    <div class="step reveal"><h3>Response</h3><p>Only listed fields leave. The full key is shown once.</p><p class="mono">ApiKey → NewApiKey</p></div>
+  </div>
+  <div class="body" style="top:830px">
+    <p class="small muted reveal">Errors take one path: a <code>UserError</code> subclass carries its status code, and one handler turns it into <code>{"detail": ...}</code>.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Service layer">
+  <p class="kicker">Walkthrough / <code>app/services/</code></p>
+  <h2>Thin routes and tasks, deep services</h2>
+  <p class="lede">Routes and Celery tasks are one or two lines. Behaviour sits behind small interfaces, so callers learn little and changes happen in one place.</p>
+  <div class="body grid-3" style="top:440px">
+    <div class="card reveal"><h3>Repository</h3><p class="small">Holds a Session. Subclasses: <code>ApiKeys</code>, <code>Accounts</code>, <code>Recordings</code>, <code>Webhooks</code>, <code>WebhookOutbox</code>, <code>RecordingProcessor</code>.</p></div>
+    <div class="card reveal"><h3>ObjectStore</h3><p class="small"><code>ObjectStore</code> → <code>EncryptedStore</code> adds AES-GCM → <code>SignalStore</code> adds NumPy save/load and min/max downsampling.</p></div>
+    <div class="card reveal"><h3>UserError</h3><p class="small"><code>Rejected</code>, <code>NotFound</code>, <code>Forbidden</code>, <code>Conflict</code>, <code>TooMany</code>… each knows its HTTP status. The CLI maps them to exit messages.</p></div>
+  </div>
+  <div class="body" style="top:780px">
+    <p class="small muted reveal">The rule (ADR 0001): if two callers need it, it is a service method. Routes never hold SQL or business rules.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Upload and ingest">
+  <p class="kicker">Walkthrough / <code>app/ingest.py</code>, <code>storage.py</code></p>
+  <h2>Parse uploads once, keep only the signal</h2>
+  <div class="body flow" style="top:300px; height:330px">
+    <div class="step reveal"><h3>Check size first</h3><p>100 MB cap and rate limits before reading. Header sizes are checked before decoding.</p></div>
+    <div class="step reveal"><h3>Pick a format</h3><p><code>UploadFormat</code> template: <code>ParquetFormat</code> or <code>EdfFormat</code> decide by magic bytes.</p></div>
+    <div class="step reveal"><h3>Validate</h3><p>All 19 electrodes, 50 s to 4 h, few NaNs, plausible µV. Errors return 422 with a reason.</p></div>
+    <div class="step reveal"><h3>Encrypt and store</h3><p>float32 (19, n) at 200 Hz, AES-GCM with the recording id as associated data.</p></div>
+  </div>
+  <div class="body grid-2" style="top:700px">
+    <div class="card reveal"><p><strong>The worker never parses user files.</strong> It only decrypts a known format, so a malicious upload can't reach the process that holds the model.</p></div>
+    <div class="card reveal"><p><strong>Filenames are discarded.</strong> They often carry patient names, and nothing needs them.</p></div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Processing">
+  <p class="kicker">Walkthrough / <code>RecordingProcessor</code></p>
+  <h2>Processing that survives crashes</h2>
+  <div class="body flow" style="top:290px; height:300px">
+    <div class="step reveal"><h3>Model</h3><p><code>@production</code> from MLflow; wrong feature version is refused.</p></div>
+    <div class="step reveal"><h3>Claim</h3><p><code>queued → running</code>, or running but idle 10 min. Commit.</p></div>
+    <div class="step reveal"><h3>Featurize</h3><p>Decrypt, 50 s windows every 10 s, insert features.</p></div>
+    <div class="step reveal"><h3>Score</h3><p>Predictions, model version and strongest finding. Commit.</p></div>
+    <div class="step reveal"><h3>Finish</h3><p>Status and webhook outbox rows in one commit.</p></div>
+  </div>
+  <div class="body grid-3" style="top:660px">
+    <div class="card reveal"><h3>Idempotent</h3><p class="small">Inserts use <code>ON CONFLICT DO NOTHING</code>, so a redelivered task is harmless.</p></div>
+    <div class="card reveal"><h3>Self-healing</h3><p class="small">Beat's <code>requeue_stuck</code> resends lost and abandoned jobs every minute.</p></div>
+    <div class="card reveal"><h3>Honest errors</h3><p class="small"><code>ProcessingError</code> text reaches the user; anything else is "internal error" and logged.</p></div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Webhooks">
+  <p class="kicker">Walkthrough / <code>WebhookOutbox</code>, <code>WebhookSender</code></p>
+  <h2>Webhooks that can't be lost or forged</h2>
+  <div class="body tall grid-2">
+    <div class="reveal">
+      <ul class="points">
+        <li><strong>Outbox.</strong> Delivery rows commit with the result. One row at a time is locked with <code>FOR UPDATE SKIP LOCKED</code>.</li>
+        <li><strong>Retries.</strong> After 1 m, 5 m, 30 m, 2 h and 12 h, then marked failed.</li>
+        <li><strong>SSRF guard.</strong> The URL must resolve to a public IP. That IP is pinned for the request, so DNS can't switch it mid-flight.</li>
+        <li><strong>Isolation.</strong> Sent from the only container with internet access.</li>
+      </ul>
+    </div>
+    <div class="reveal">
+      <h3>Receivers verify a signature</h3>
+      <pre class="code">X-EEG-Signature: t=1765720000,v1=<span class="s">9f2c…</span>
+
+<span class="k">v1</span> = HMAC-SHA256(
+  webhook_secret,
+  <span class="s">"{t}."</span> + raw_body
+)</pre>
+      <p class="small muted" style="margin-top:18px">The secret is shown once, when the webhook is created.</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Security">
+  <p class="kicker">Walkthrough / security</p>
+  <h2>Two kinds of caller, two kinds of credential</h2>
+  <div class="body tall grid-2">
+    <div class="card reveal"><h3>Machines: API keys</h3><ul class="small"><li><code>eeg_&lt;prefix&gt;_&lt;secret&gt;</code>; only an HMAC of the secret, with a server-side pepper, is stored.</li><li>Expire after 90 days by default; at most 10 active.</li><li>Can upload and read, but can't manage the account.</li></ul></div>
+    <div class="card reveal"><h3>People: viewer logins</h3><ul class="small"><li>argon2id passwords; unknown emails still run a hash to equalise timing.</li><li><code>__Host-eeg_session</code> cookie: HttpOnly, Secure, SameSite=Strict.</li><li>Cookie writes need <code>Origin</code> = the viewer, which also blocks sibling subdomains.</li></ul></div>
+    <div class="card reveal"><h3>Every response</h3><p class="small">Strict CSP (<code>default-src 'self'</code>), nosniff, no-referrer. Pydantic schemas never include hashes or secrets.</p></div>
+    <div class="card reveal"><h3>Limits and retention</h3><p class="small">Redis rate limits per key, user, IP and email. Recordings purge after 30 days, signal objects included.</p></div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Viewer">
+  <p class="kicker">Walkthrough / <code>web/src/Viewer.tsx</code></p>
+  <h2>The viewer puts the model next to the evidence</h2>
+  <div class="body" style="top:250px; display:grid; grid-template-columns: 900px 1fr; gap:56px">
+    <img class="shot reveal" src="assets/viewer.png" alt="Viewer with a recordings rail on the left, a labelled recording at Seizure 61%, the probability timeline, and 18 double-banana traces under a seizure finding band" style="width:900px">
+    <div class="reveal">
+      <ul class="points small">
+        <li><strong>Rail:</strong> upload with an optional label, every recording with its status or strongest finding. Filenames are never stored.</li>
+        <li><strong>Timeline:</strong> stacked class probabilities per window. Click to jump.</li>
+        <li><strong>Traces:</strong> 18 double-banana derivations in chain order, computed and min/max downsampled on the server.</li>
+        <li><strong>Finding band:</strong> windows whose top class is a pattern at 50% or more shade their labelled 10 s, with the run's peak in the tag.</li>
+        <li><strong>Paging:</strong> arrow keys, 10, 20 or 120 s pages, auto or fixed gain with a calibration mark.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Themes and phone">
+  <p class="kicker">Walkthrough / <code>web/src/display.ts</code>, <code>style.css</code></p>
+  <h2>Dark at night, one chain at a time on a phone</h2>
+  <div class="body" style="top:230px; display:grid; grid-template-columns: 820px 250px 250px; gap:40px; align-items:start">
+    <img class="shot reveal" src="assets/viewer-dark.png" alt="The same review page in the dark theme" style="width:820px">
+    <img class="shot reveal" src="assets/viewer-phone.png" alt="Phone review page showing the right temporal chain, a seizure tag, and previous and next buttons above a tab bar" style="width:250px">
+    <img class="shot reveal" src="assets/recordings-phone.png" alt="Phone recordings page with upload and a recording at Seizure 61%" style="width:250px">
+  </div>
+  <div class="body grid-3 reveal" style="top:820px">
+    <p class="small"><strong>Themes:</strong> every colour is a CSS variable, light and dark, checked for contrast. The device setting decides unless the user picks one.</p>
+    <p class="small"><strong>Phone:</strong> pick a chain, swipe to page, 44 px controls within thumb reach, tabs at the bottom.</p>
+    <p class="small"><strong>Pages:</strong> Account in one page of sections; Webhooks shows each one's last delivery and how to verify signatures.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Models">
+  <p class="kicker">Walkthrough / <code>eeg/models.py</code>, <code>app/services/training.py</code>, <code>web/src/Models.tsx</code></p>
+  <h2>Train, compare and promote from the app</h2>
+  <div class="body" style="top:250px; display:grid; grid-template-columns: 900px 1fr; gap:56px">
+    <img class="shot reveal" src="assets/models.png" alt="Models page listing an MLP at validation KL 1.044 and LightGBM at 0.968, which scores uploads, with Train buttons and a completed training job" style="width:900px">
+    <div class="reveal">
+      <ul class="points small">
+        <li><strong>One interface:</strong> every model is an MLflow pyfunc that takes the 534 features and returns six probabilities, so the worker never cares which kind it loads.</li>
+        <li><strong>MLP:</strong> 256-128 ReLU, KL loss straight on the vote distribution, confidence weights, early stopping. Val KL 1.044 against LightGBM's 0.968, so LightGBM stays in production.</li>
+        <li><strong>GPU worker:</strong> its own image and queue, one job at a time, <code>data/</code> mounted read-only, no recording keys.</li>
+        <li><strong>Admins only:</strong> a viewer login with <code>is_admin</code>. Promotion refuses a model built on other features.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="API reference">
+  <p class="kicker">Walkthrough / <code>app/openapi.py</code></p>
+  <h2>An API reference worth reading</h2>
+  <div class="body" style="top:250px; display:grid; grid-template-columns: 900px 1fr; gap:56px">
+    <img class="shot reveal" src="assets/api-docs.png" alt="Scalar API reference at /docs with tag groups, an introduction on authentication, errors and webhooks, and an authentication panel" style="width:900px">
+    <div class="reveal">
+      <ul class="points small">
+        <li><strong>Scalar at <code>/docs</code></strong>, served from our own origin: no CDN, telemetry off, under the CSP.</li>
+        <li><strong>Both credentials declared:</strong> the <code>X-API-Key</code> header and the viewer session cookie, per route.</li>
+        <li><strong>Every route</strong> has a summary, a description and the errors it can return.</li>
+        <li><strong>Webhook events</strong> are documented with their payload and how to verify the signature.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Testing">
+  <p class="kicker">Walkthrough / <code>tests/</code></p>
+  <h2>How we know it works</h2>
+  <div class="body tall grid-2">
+    <div class="card reveal"><h3>Unit tests: no download needed</h3><ul class="small"><li>Synthetic sines: a 10 Hz sine lands in alpha; symmetric input gives zero asymmetry.</li><li>No patient in two splits; confidence weights behave.</li><li>EDF and Parquet parsing, size checks before decoding.</li><li>Webhook signing, URL guard, IP pinning, retry schedule, encryption round trip.</li><li>Both model types learn and survive an MLflow round trip.</li></ul></div>
+    <div class="card reveal"><h3>End to end, against the running stack</h3><ul class="small"><li>Upload Parquet and EDF, receive a signed webhook, read predictions.</li><li>Corrupt files fail with a reason; other users get 404.</li><li>Cookie writes without the viewer's Origin get 403.</li><li>Keys expire, revoke and rate-limit as documented.</li><li>Admin routes refuse API keys and non-admins; <code>/docs</code> is self-hosted.</li><li>Labels rename and clear, the bipolar montage has 18 channels, webhooks report their last delivery.</li></ul></div>
+  </div>
+  <div class="body" style="top:820px">
+    <p class="small muted reveal"><code>pytest</code> runs 61 unit tests in about 15 s; <code>npm test</code> checks how findings merge into bands. <code>alembic check</code> confirms the ORM models match the live schema.</p>
+  </div>
+</section>
+
+<section class="slide" aria-label="Running it">
+  <p class="kicker">Walkthrough / operations</p>
+  <h2>Running it</h2>
+  <div class="body tall grid-2">
+    <pre class="code reveal"><span class="d">train and promote a model</span>
+python -m eeg.dataset
+python -m eeg.train --model mlp
+python -m app.cli promote <span class="s">RUN_ID</span>
+
+<span class="d">run the stack</span>
+docker compose up -d --build
+
+<span class="d">a user, a password, a key</span>
+python -m app.cli set-password <span class="s">EMAIL</span>
+python -m app.cli create-key <span class="s">EMAIL</span>
+python -m app.cli make-admin <span class="s">EMAIL</span></pre>
+    <div class="reveal">
+      <ul class="points small">
+        <li><strong>Schema changes:</strong> edit <code>app/models.py</code>, then <code>alembic revision --autogenerate</code>. The <code>init</code> service applies migrations on start.</li>
+        <li><strong>Observability:</strong> Prometheus scrapes API and Celery metrics; logs are JSON lines with the recording id.</li>
+        <li><strong>Secrets:</strong> <code>.env</code> holds them. Back it up: without <code>DATA_KEY</code> stored signals can't be decrypted.</li>
+        <li><strong>Viewer development:</strong> <code>npm run dev</code> proxies <code>/v1</code> to the stack.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="slide" aria-label="Limitations and next steps">
+  <p class="kicker">Next</p>
+  <h2>Known limits and what comes next</h2>
+  <div class="body tall grid-2">
+    <div class="card alarm reveal"><h3>Limits today</h3><ul class="small"><li>LPD and LRDA are often called "other".</li><li>Test-set KL not yet measured; it is read once, on purpose.</li><li>A signal page decrypts the whole recording on a cache miss.</li><li>One machine, one Compose stack, no failover.</li></ul></div>
+    <div class="card accent reveal"><h3>Next</h3><ul class="small"><li>A model that beats LightGBM: the MLP stops after 2 good epochs, so it needs regularisation or raw-signal input.</li><li>Chunked signal storage, so a page reads only what it shows.</li><li>Per-class calibration and review of the weak classes.</li><li>Off-site encrypted backups of Postgres and S3, with <code>DATA_KEY</code> kept apart.</li></ul></div>
+  </div>
+</section>
+
+<section class="slide title-slide" aria-label="Closing">
+  <div class="top"><span>EEG review</span><span>Updated 14 December 2026</span></div>
+  <h1>Questions,<br>and where to look</h1>
+  <p class="lede" style="top:430px">Source: github.com/TheFJcurve/harmful-brain-activity. Design notes: <code>CLAUDE.md</code> and <code>docs/adr/</code>. This deck: <code>docs/slides/index.html</code>.</p>
+  <div class="ribbon" aria-hidden="true">
+    <span style="background:var(--seizure);flex:1"></span><span style="background:var(--lpd);flex:1"></span><span style="background:var(--gpd);flex:1"></span><span style="background:var(--lrda);flex:1"></span><span style="background:var(--grda);flex:1"></span><span style="background:var(--other);flex:1"></span>
+  </div>
+  <div class="foot"><span>Internal review</span><span>Arrow keys to navigate, E to edit</span></div>
+</section>
+
+</main>
+</div>
+<div class="progress" id="progress"></div>
+<div class="edit-hotzone" id="editHotzone"></div>
+<button class="edit-toggle" id="editToggle" title="Edit text (E). Ctrl+S saves a copy.">Edit</button>
+
+<script>
+class SlidePresentation {
+  constructor() {
+    this.stage = document.getElementById("deckStage");
+    this.slides = Array.from(document.querySelectorAll(".slide"));
+    this.progress = document.getElementById("progress");
+    this.lastWheel = 0;
+    this.scaleStageToWindow();
+    addEventListener("resize", () => this.scaleStageToWindow());
+    addEventListener("keydown", (event) => this.onKey(event));
+    addEventListener("wheel", (event) => this.onWheel(event), { passive: true });
+    addEventListener("hashchange", () => this.show(this.slideFromHash()));
+    this.listenForSwipes();
+    this.show(this.slideFromHash());
+  }
+
+  scaleStageToWindow() {
+    const scale = Math.min(innerWidth / 1920, innerHeight / 1080);
+    const left = (innerWidth - 1920 * scale) / 2;
+    const top = (innerHeight - 1080 * scale) / 2;
+    this.stage.style.transform = `translate(${left}px, ${top}px) scale(${scale})`;
+  }
+
+  slideFromHash() {
+    const slideNumber = parseInt(location.hash.replace("#", ""), 10);
+    return Number.isFinite(slideNumber) ? slideNumber - 1 : 0;
+  }
+
+  show(index) {
+    this.current = Math.max(0, Math.min(index, this.slides.length - 1));
+    this.slides.forEach((slide, i) => {
+      slide.classList.toggle("active", i === this.current);
+      slide.classList.toggle("visible", i === this.current);
+    });
+    this.progress.style.width = `${((this.current + 1) / this.slides.length) * 100}%`;
+    history.replaceState(null, "", `#${this.current + 1}`);
+  }
+
+  onKey(event) {
+    if (document.body.classList.contains("editing")) return;
+    const forward = ["ArrowRight", "ArrowDown", "PageDown", " "];
+    const backward = ["ArrowLeft", "ArrowUp", "PageUp"];
+    if (forward.includes(event.key)) { event.preventDefault(); this.show(this.current + 1); }
+    if (backward.includes(event.key)) { event.preventDefault(); this.show(this.current - 1); }
+    if (event.key === "Home") this.show(0);
+    if (event.key === "End") this.show(this.slides.length - 1);
+  }
+
+  onWheel(event) {
+    const now = Date.now();
+    if (document.body.classList.contains("editing") || now - this.lastWheel < 700 || Math.abs(event.deltaY) < 20) return;
+    this.lastWheel = now;
+    this.show(this.current + (event.deltaY > 0 ? 1 : -1));
+  }
+
+  listenForSwipes() {
+    let startX = null;
+    addEventListener("touchstart", (event) => { startX = event.touches[0].clientX; }, { passive: true });
+    addEventListener("touchend", (event) => {
+      if (startX === null) return;
+      const distance = event.changedTouches[0].clientX - startX;
+      if (Math.abs(distance) > 50) this.show(this.current + (distance < 0 ? 1 : -1));
+      startX = null;
+    });
+  }
+}
+
+class InlineEditor {
+  constructor() {
+    this.toggle = document.getElementById("editToggle");
+    this.hotzone = document.getElementById("editHotzone");
+    this.isActive = false;
+    this.hideTimer = null;
+    this.editableSelector = ".slide h1, .slide h2, .slide h3, .slide p, .slide li, .slide td, .slide pre";
+    this.toggle.addEventListener("click", () => this.toggleEditMode());
+    this.hotzone.addEventListener("click", () => this.toggleEditMode());
+    for (const element of [this.hotzone, this.toggle]) {
+      element.addEventListener("mouseenter", () => this.showToggle());
+      element.addEventListener("mouseleave", () => this.hideToggleSoon());
+    }
+    addEventListener("keydown", (event) => this.onKey(event));
+  }
+
+  showToggle() {
+    clearTimeout(this.hideTimer);
+    this.toggle.classList.add("show");
+  }
+
+  hideToggleSoon() {
+    this.hideTimer = setTimeout(() => { if (!this.isActive) this.toggle.classList.remove("show"); }, 400);
+  }
+
+  toggleEditMode() {
+    this.isActive = !this.isActive;
+    document.body.classList.toggle("editing", this.isActive);
+    this.toggle.classList.toggle("active", this.isActive);
+    this.toggle.textContent = this.isActive ? "Done" : "Edit";
+    document.querySelectorAll(this.editableSelector).forEach((element) => {
+      if (this.isActive) element.setAttribute("contenteditable", "true");
+      else element.removeAttribute("contenteditable");
+    });
+  }
+
+  onKey(event) {
+    const typingInEditableText = event.target.getAttribute && event.target.getAttribute("contenteditable") === "true";
+    if ((event.key === "e" || event.key === "E") && !typingInEditableText && !event.ctrlKey && !event.metaKey) this.toggleEditMode();
+    if ((event.ctrlKey || event.metaKey) && event.key === "s") {
+      event.preventDefault();
+      this.downloadEditedCopy();
+    }
+  }
+
+  downloadEditedCopy() {
+    const copy = document.documentElement.cloneNode(true);
+    copy.querySelectorAll("[contenteditable]").forEach((element) => element.removeAttribute("contenteditable"));
+    copy.querySelectorAll(".slide").forEach((slide) => slide.classList.remove("active", "visible"));
+    copy.querySelector("body").classList.remove("editing");
+    copy.querySelector(".deck-stage").removeAttribute("style");
+    copy.querySelector(".progress").removeAttribute("style");
+    const html = "<!doctype html>\n" + copy.outerHTML;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    link.download = "index.html";
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }
+}
+
+new SlidePresentation();
+new InlineEditor();
+</script>
+</body>
+</html>

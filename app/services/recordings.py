@@ -6,7 +6,7 @@ from sqlalchemy import ColumnElement, delete, func, select
 
 from app import config
 from app.models import Prediction, Recording
-from app.services.base import Repository
+from app.services.base import FIRST_PAGE, Pagination, Repository
 from app.services.errors import Conflict, NotFound
 from app.services.storage import signals
 from eeg.config import EEG_SAMPLE_RATE
@@ -16,12 +16,13 @@ PROCESSING = ("queued", "running")
 
 
 class Recordings(Repository):
-    def create(self, user_id: int, signal: np.ndarray) -> Recording:
+    def create(self, user_id: int, signal: np.ndarray, label: str | None = None) -> Recording:
         recording_id = uuid4()
         signals.save(recording_id, signal)
         recording = Recording(
             id=recording_id,
             user_id=user_id,
+            label=label,
             duration_s=signal.shape[1] / EEG_SAMPLE_RATE,
         )
         self.db.add(recording)
@@ -34,20 +35,25 @@ class Recordings(Repository):
             raise NotFound("recording not found")
         return recording
 
-    def for_user(self, user_id: int) -> list[Recording]:
-        query = select(Recording).where(Recording.user_id == user_id).order_by(Recording.created_at.desc()).limit(200)
-        return self.db.scalars(query).all()
+    def for_user(self, user_id: int, pagination: Pagination = FIRST_PAGE) -> dict:
+        query = select(Recording).where(Recording.user_id == user_id).order_by(Recording.created_at.desc())
+        return self.page(query, pagination)
+
+    def rename(self, user_id: int, recording_id: UUID, label: str | None) -> Recording:
+        recording = self.get(user_id, recording_id)
+        recording.label = label
+        return recording
 
     def active(self, user_id: int) -> int:
         return self.db.scalar(
             select(func.count()).where(Recording.user_id == user_id, Recording.status.in_(PROCESSING))
         )
 
-    def predictions(self, user_id: int, recording_id: UUID) -> dict:
+    def predictions(self, user_id: int, recording_id: UUID, pagination: Pagination = FIRST_PAGE) -> dict:
         recording = self.get(user_id, recording_id)
         if recording.status != "completed":
             raise Conflict(f"recording is {recording.status}")
-        rows = self.db.scalars(
+        query = (
             select(Prediction)
             .where(
                 Prediction.recording_id == recording_id,
@@ -55,8 +61,11 @@ class Recordings(Repository):
             )
             .order_by(Prediction.window_start_s)
         )
-        windows = [{"window_start_s": p.window_start_s, **dict(zip(CLASSES, p.probabilities))} for p in rows]
-        return {"model_version": recording.model_version, "windows": windows}
+        page = self.page(query, pagination)
+        page["items"] = [
+            {"window_start_s": p.window_start_s, **dict(zip(CLASSES, p.probabilities))} for p in page["items"]
+        ]
+        return {"model_version": recording.model_version, **page}
 
     def delete(self, user_id: int, recording_id: UUID) -> None:
         if not self.erase(Recording.id == recording_id, Recording.user_id == user_id):

@@ -140,7 +140,7 @@ Alert rules for Grafana live in `~/self-hosting/grafana/provisioning/alerting/ee
 | `eeg/features.py` | Montage, filtering and band-power features (shared by training and, later, the service) |
 | `eeg/dataset.py` | Vote labels, the patient split, and the feature-table builder |
 | `eeg/train.py` | LightGBM training, the KL metric, and the one-time test evaluation |
-| `app/` | The service: `services/` (all logic, one module per area), `api.py` (routes), `tasks.py` (Celery), `cli.py` (init, keys, passwords, promote) |
+| `app/` | The service: `services/` (all logic, one module per area), `api/` (routes, one file per area), `tasks.py` (Celery), `cli.py` (init, keys, passwords, promote) |
 | `web/` | The viewer: React + uPlot, built into the API image |
 | `migrations/` | Database schema (Alembic) |
 | `compose.yml`, `Dockerfile` | The local service stack |

@@ -189,7 +189,7 @@ def test_bipolar_montage_subtracts_each_derivation_in_reading_order():
 def test_labels_are_trimmed_and_limited():
     import pydantic
 
-    from app.api import LabelIn, clean_label
+    from app.api.recordings import LabelIn, clean_label
 
     assert clean_label("  night study ") == "night study"
     assert clean_label("   ") is None and clean_label(None) is None

@@ -35,7 +35,7 @@ class ModelRegistry:
     @staticmethod
     @functools.cache
     def load(version: str):
-        return mlflow.lightgbm.load_model(f"models:/{config.MODEL_NAME}/{version}")
+        return mlflow.pyfunc.load_model(f"models:/{config.MODEL_NAME}/{version}")
 
     def production(self) -> tuple[str, object]:
         client = mlflow.MlflowClient()
@@ -118,7 +118,7 @@ class RecordingProcessor(Repository):
         starts: np.ndarray,
         features: np.ndarray,
     ) -> None:
-        probabilities = model.predict(pd.DataFrame(features, columns=FEATURE_NAMES))
+        probabilities = np.asarray(model.predict(pd.DataFrame(features, columns=FEATURE_NAMES)))
         rows = [
             {
                 "recording_id": recording_id,

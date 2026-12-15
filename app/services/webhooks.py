@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 
 from app import config
 from app.models import Webhook, WebhookDelivery
-from app.services.base import Repository
+from app.services.base import FIRST_PAGE, Pagination, Repository
 from app.services.errors import NotFound, Rejected
 
 log = logging.getLogger(__name__)
@@ -90,8 +90,21 @@ class Webhooks(Repository):
         self.db.flush()
         return webhook
 
-    def for_user(self, user_id: int) -> list[Webhook]:
-        return self.db.scalars(select(Webhook).where(Webhook.user_id == user_id).order_by(Webhook.created_at)).all()
+    def for_user(self, user_id: int, pagination: Pagination = FIRST_PAGE) -> dict:
+        page = self.page(select(Webhook).where(Webhook.user_id == user_id).order_by(Webhook.created_at), pagination)
+        latest = self.latest_deliveries([webhook.id for webhook in page["items"]])
+        for webhook in page["items"]:
+            webhook.last_delivery = latest.get(webhook.id)
+        return page
+
+    def latest_deliveries(self, webhook_ids: list[UUID]) -> dict[UUID, WebhookDelivery]:
+        newest_per_webhook = (
+            select(WebhookDelivery)
+            .where(WebhookDelivery.webhook_id.in_(webhook_ids))
+            .distinct(WebhookDelivery.webhook_id)
+            .order_by(WebhookDelivery.webhook_id, WebhookDelivery.id.desc())
+        )
+        return {delivery.webhook_id: delivery for delivery in self.db.scalars(newest_per_webhook)}
 
     def delete(self, user_id: int, webhook_id: UUID) -> None:
         webhook = self.db.get(Webhook, webhook_id)

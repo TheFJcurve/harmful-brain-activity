@@ -8,6 +8,9 @@ x-env: &env
   S3_SECRET_KEY: ${S3_SECRET_KEY:?set in .env}
   MLFLOW_TRACKING_URI: http://mlflow:5000
   PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://eeg.tail.sargun.ca}
+  KERAS_HOME: /tmp/keras
+  MPLCONFIGDIR: /tmp/matplotlib
+  TF_CPP_MIN_LOG_LEVEL: "2"
 
 x-secrets: &secrets
   API_KEY_PEPPER: ${API_KEY_PEPPER:?set in .env}
@@ -114,6 +117,21 @@ services:
     container_name: eeg-beat
     <<: *app
     command: celery -A app.tasks beat --loglevel INFO --schedule /tmp/celerybeat-schedule
+
+  trainer:
+    container_name: eeg-trainer
+    <<: *app
+    build: { context: ., target: trainer }
+    image: eeg-trainer
+    command: celery -A app.tasks worker --queues gpu --concurrency 1 --events --loglevel INFO
+    tmpfs: [/tmp:size=4g]
+    volumes:
+      - ./data:/srv/data:ro
+      - ./splits.csv:/srv/splits.csv:ro
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
 
   celery-exporter:
     container_name: eeg-celery-exporter

@@ -49,11 +49,12 @@ def new_key(days: int = 1, email: str | None = None) -> str:
     return cli("create-key", email or f"e2e-{uuid.uuid4()}@example.test", "--days", str(days))
 
 
-def upload(key: str, content: bytes, expect: int = 202) -> dict:
+def upload(key: str, content: bytes, expect: int = 202, label: str | None = None) -> dict:
     r = httpx.post(
         f"{API}/v1/recordings",
         headers={"X-API-Key": key},
-        files={"file": ("r", content)},
+        files={"file": ("patient-0412_night.parquet", content)},
+        data={"label": label} if label is not None else None,
         timeout=60,
     )
     assert r.status_code == expect, r.text
@@ -85,15 +86,42 @@ def test_upload_to_signed_webhook_and_predictions(hooks):
     rng = np.random.default_rng(0)
     buffer = io.BytesIO()
     recording(120, lambda i, e, t: rng.normal(scale=30, size=t.size)).astype("float32").to_parquet(buffer)
-    good = upload(key, buffer.getvalue())["id"]
+    good = upload(key, buffer.getvalue(), label="  night study ")["id"]
     assert wait_for_hook(received, secret, good)["status"] == "completed"
     predictions = httpx.get(f"{API}/v1/recordings/{good}/predictions", headers=headers).json()
-    assert [w["window_start_s"] for w in predictions["windows"]] == list(range(0, 80, 10))
-    assert all(abs(sum(v for k, v in w.items() if k != "window_start_s") - 1) < 1e-3 for w in predictions["windows"])
+    assert [w["window_start_s"] for w in predictions["items"]] == list(range(0, 80, 10))
+    assert (predictions["page"], predictions["page_size"], predictions["total"]) == (1, 100, 8)
+    second_page = httpx.get(
+        f"{API}/v1/recordings/{good}/predictions", headers=headers, params={"page": 2, "page_size": 3}
+    ).json()
+    assert [w["window_start_s"] for w in second_page["items"]] == [30, 40, 50]
+    assert (second_page["page"], second_page["page_size"], second_page["total"]) == (2, 3, 8)
+    for bad in ({"page": 0}, {"page_size": 0}, {"page_size": 1001}):
+        assert httpx.get(f"{API}/v1/recordings", headers=headers, params=bad).status_code == 422
+    assert all(abs(sum(v for k, v in w.items() if k != "window_start_s") - 1) < 1e-3 for w in predictions["items"])
     scored = httpx.get(f"{API}/v1/recordings/{good}", headers=headers).json()
-    highest_window_probability = max(v for w in predictions["windows"] for k, v in w.items() if k != "window_start_s")
-    assert scored["top_class"] in predictions["windows"][0]
+    highest_window_probability = max(v for w in predictions["items"] for k, v in w.items() if k != "window_start_s")
+    assert scored["top_class"] in predictions["items"][0]
     assert abs(scored["top_confidence"] - highest_window_probability) < 1e-5
+    assert scored["label"] == "night study" and "patient-0412" not in json.dumps(scored)
+
+    renamed = httpx.patch(f"{API}/v1/recordings/{good}", headers=headers, json={"label": "ward 3, bed 2"})
+    assert renamed.status_code == 200 and renamed.json()["label"] == "ward 3, bed 2"
+    assert httpx.patch(f"{API}/v1/recordings/{good}", headers=headers, json={"label": " "}).json()["label"] is None
+    assert httpx.patch(f"{API}/v1/recordings/{good}", headers=headers, json={"label": "x" * 101}).status_code == 422
+    other_user = {"X-API-Key": new_key()}
+    assert httpx.patch(f"{API}/v1/recordings/{good}", headers=other_user, json={"label": "mine"}).status_code == 404
+
+    signal_url = f"{API}/v1/recordings/{good}/signal"
+    bipolar = httpx.get(signal_url, headers=headers, params={"montage": "bipolar", "end_s": 10}).json()
+    assert len(bipolar["channels"]) == 18 and bipolar["channels"][0] == "Fp1-F7"
+    assert bipolar["chains"][0]["name"] == "Left temporal"
+    assert len(httpx.get(signal_url, headers=headers, params={"end_s": 10}).json()["channels"]) == 19
+    assert httpx.get(signal_url, headers=headers, params={"montage": "laplacian"}).status_code == 422
+
+    delivered = httpx.get(f"{API}/v1/webhooks", headers=headers).json()["items"][0]["last_delivery"]
+    assert delivered["status"] == "delivered" and delivered["attempts"] == 1 and delivered["last_error"] is None
+    assert httpx.get(f"{API}/v1/recordings", headers=headers, params={"page": 1_000_001}).status_code == 422
 
     from_edf = upload(key, edf(sine(256), EDF_LABELS, 256))["id"]
     assert wait_for_hook(received, secret, from_edf)["status"] == "completed"
@@ -120,6 +148,9 @@ def test_viewer_login_reads_only():
     page = httpx.get(f"{API}/")
     assert page.status_code == 200 and '<div id="root">' in page.text
     assert "default-src 'self'" in page.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
+    assert page.headers["Cache-Control"] == "no-cache"
+    assert "frame-ancestors 'self'" in httpx.get(f"{API}/docs").headers["Content-Security-Policy"]
 
     with httpx.Client(base_url=API) as browser:
         assert (
@@ -140,7 +171,7 @@ def test_viewer_login_reads_only():
         assert cookie.startswith("__Host-eeg_session=") and "HttpOnly" in cookie and "SameSite=strict" in cookie
         assert browser.post("/v1/session", json={"email": email, "password": password}).status_code == 403
 
-        assert recording_id in [r["id"] for r in browser.get("/v1/recordings").json()]
+        assert recording_id in [r["id"] for r in browser.get("/v1/recordings").json()["items"]]
         signal = browser.get(
             f"/v1/recordings/{recording_id}/signal",
             params={"start_s": 50, "end_s": 70, "points": 100},
@@ -181,7 +212,7 @@ def test_account_writes_need_the_viewer_origin():
         assert created.status_code == 201, created.text
         key = created.json()["key"]
         assert httpx.get(f"{API}/v1/recordings", headers={"X-API-Key": key}).status_code == 200
-        listed = {k["prefix"]: k for k in browser.get("/v1/keys").json()}
+        listed = {k["prefix"]: k for k in browser.get("/v1/keys").json()["items"]}
         assert listed[key.split("_")[1]]["name"] == "lab" and listed[key.split("_")[1]]["last_used_at"]
 
         assert httpx.post(f"{API}/v1/keys", headers={"X-API-Key": key}, json={}).status_code == 403
@@ -230,3 +261,34 @@ def test_requests_are_rate_limited_per_key():
         responses = [client.get(f"{API}/v1/webhooks", headers=headers) for _ in range(61)]
     assert [r.status_code for r in responses] == [200] * 60 + [429]
     assert 0 < int(responses[-1].headers["Retry-After"]) <= 60
+
+
+def test_admin_routes_need_an_admin_viewer_session():
+    email, password = f"e2e-{uuid.uuid4()}@example.test", "correct horse battery"
+    key = new_key(email=email)
+    cli("set-password", email, stdin=password + "\n")
+    ours = {"Origin": API}
+    assert httpx.get(f"{API}/v1/admin/models", headers={"X-API-Key": key}).status_code == 403
+
+    with httpx.Client(base_url=API) as browser:
+        login = browser.post("/v1/session", headers=ours, json={"email": email, "password": password})
+        assert login.status_code == 204
+        assert browser.get("/v1/me").json()["is_admin"] is False
+        assert browser.get("/v1/admin/models").status_code == 403
+        assert browser.post("/v1/admin/training", json={"model_type": "mlp"}, headers=ours).status_code == 403
+
+        cli("make-admin", email)
+        assert browser.get("/v1/me").json()["is_admin"] is True
+        assert browser.get("/v1/admin/models").status_code == 200
+        assert browser.get("/v1/admin/training").status_code == 200
+        assert browser.post("/v1/admin/models/999999/promote", headers=ours).status_code == 404
+        assert browser.post("/v1/me/delete", json={"password": password}, headers=ours).status_code == 204
+
+
+def test_api_reference_is_self_hosted_under_the_csp():
+    page = httpx.get(f"{API}/docs")
+    assert page.status_code == 200
+    assert "default-src 'self'" in page.headers["content-security-policy"]
+    assert "http" not in page.text.split("<body>")[1]
+    assert httpx.get(f"{API}/scalar/standalone.js").status_code == 200
+    assert "recording.completed" in httpx.get(f"{API}/openapi.json").json()["webhooks"]

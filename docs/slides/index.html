@@ -486,7 +486,9 @@ body.editing [contenteditable="true"] { outline: 2px dashed rgba(36, 70, 200, 0.
   dataset.py     <i>splits, feature build, loading</i>
   train.py       <i>LightGBM, KL metric, MLflow</i>
 <b>app/</b>            <i>the service</i>
-  api.py         <i>FastAPI routes, auth, middleware</i>
+  <b>api/</b>           <i>one FastAPI router per area</i>
+    common.py    <i>auth, DB session, paging, enqueue</i>
+    site.py      <i>middleware, /docs, viewer files</i>
   schemas.py     <i>Pydantic response models</i>
   models.py      <i>SQLAlchemy ORM models</i>
   ingest.py      <i>Parquet and EDF parsing</i>
@@ -494,12 +496,13 @@ body.editing [contenteditable="true"] { outline: 2px dashed rgba(36, 70, 200, 0.
   cli.py         <i>init, keys, passwords, promote</i>
   <b>services/</b>      <i>all behaviour lives here</i></pre>
     <pre class="tree reveal"><b>web/src/</b>        <i>React + uPlot viewer</i>
-  App.tsx        <i>login, recordings list, upload</i>
-  Viewer.tsx     <i>traces, ribbon, paging</i>
-  Account.tsx    <i>profile, keys, webhooks</i>
+  App.tsx        <i>shell, routes, in-app docs</i>
+  Viewer.tsx     <i>traces, finding band, timeline</i>
+  Recordings.tsx <i>rail, upload with label</i>
+  Account.tsx    <i>profile, theme, keys</i>
   api.ts         <i>ApiClient and types</i>
 <b>migrations/</b>     <i>Alembic, one file per change</i>
-<b>tests/</b>          <i>47 unit + 6 end-to-end</i>
+<b>tests/</b>          <i>61 unit + 8 end-to-end</i>
 <b>docs/</b>           <i>ADR and this deck</i>
 compose.yml      <i>the whole stack</i>
 Dockerfile       <i>web build + Python image</i></pre>
@@ -656,13 +659,14 @@ Dockerfile       <i>web build + Python image</i></pre>
   <p class="kicker">Walkthrough / <code>app/openapi.py</code></p>
   <h2>An API reference worth reading</h2>
   <div class="body" style="top:250px; display:grid; grid-template-columns: 900px 1fr; gap:56px">
-    <img class="shot reveal" src="assets/api-docs.png" alt="Scalar API reference at /docs with tag groups, an introduction on authentication, errors and webhooks, and an authentication panel" style="width:900px">
+    <img class="shot reveal" src="assets/api-docs.png" alt="The API reference inside the app at #/docs, open at Upload a recording, with callouts and a request example" style="width:900px">
     <div class="reveal">
       <ul class="points small">
         <li><strong>Scalar at <code>/docs</code></strong>, served from our own origin: no CDN, telemetry off, under the CSP.</li>
         <li><strong>Both credentials declared:</strong> the <code>X-API-Key</code> header and the viewer session cookie, per route.</li>
         <li><strong>Every route</strong> has a summary, a description and the errors it can return.</li>
         <li><strong>Webhook events</strong> are documented with their payload and how to verify the signature.</li>
+        <li><strong>Inside the app</strong> at <code>#/docs</code>: it follows the theme toggle without reloading, and each section has a link you can share.</li>
       </ul>
     </div>
   </div>
